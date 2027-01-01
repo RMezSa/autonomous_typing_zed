@@ -6,7 +6,8 @@ distance from where the finger will land to the key, already in metres.
 """
 import math
 
-KP = 1.0                # depth / fx per pixel is 1 metre per metre
+KP = 0.4                # the coordinator's depth / fx is 1.0, which hunts: the camera shows a move about
+                        # two frames late, and with that delay a gain above about 0.6 never settles
 KI_PER_SEC = 0.14       # 0.0001 m/px/s at 0.0007 m/px
 DEADBAND_M = 0.001
 STEP_MAX_M = 0.003
@@ -19,7 +20,8 @@ def clamp(v, limit):
 
 
 class PIAlign:
-    def __init__(self):
+    def __init__(self, kp=KP):
+        self.kp = kp
         self.integral, self.last = [0.0, 0.0], None
 
     def step(self, error, now):
@@ -34,5 +36,5 @@ class PIAlign:
             if not inside:
                 self.integral[i] += KI_PER_SEC * e * dt
             self.integral[i] = clamp(self.integral[i], INTEGRAL_MAX_M)
-            out.append(0.0 if inside else clamp(KP * e + self.integral[i], STEP_MAX_M))
+            out.append(0.0 if inside else clamp(self.kp * e + self.integral[i], STEP_MAX_M))
         return out

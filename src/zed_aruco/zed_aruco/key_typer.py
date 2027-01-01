@@ -24,7 +24,7 @@ from std_msgs.msg import Float64MultiArray, String
 import tf2_ros
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
-from zed_aruco.pi_align import PIAlign
+from zed_aruco.pi_align import KP, PIAlign
 
 BASE, CAMERA, TIP = 'base', 'camera_optical_frame', 'finger_tip'
 LOOK = (0.42, 0.0, 0.32)     # arm goal for the look pose: all four markers visible, gripper clear
@@ -63,6 +63,8 @@ class KeyTyper(Node):
         self.declare_parameter('keymap', '')
         self.declare_parameter('visual_servo', True)
         self.visual_servo = self.get_parameter('visual_servo').value
+        self.declare_parameter('kp', KP)
+        self.kp = self.get_parameter('kp').value
         with open(self.get_parameter('keymap').value) as f:
             k = json.load(f)
         self.keys, h = k['keys'], k['marker_size'] / 2
@@ -200,7 +202,7 @@ class KeyTyper(Node):
 
     def align(self, goal, label):
         """PI loop on the camera. Return the distance from the tip to the panel once aligned."""
-        pi, inside, seen = PIAlign(), 0, self.image.header.stamp
+        pi, inside, seen = PIAlign(self.kp), 0, self.image.header.stamp
         key, trace, lost, end = np.array(self.keys[label][:2]), [], 0, time.time() + ALIGN_TIMEOUT
         while time.time() < end:
             m = self.image
