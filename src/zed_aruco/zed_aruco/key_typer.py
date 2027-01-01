@@ -1,0 +1,320 @@
+"""Types a launch key on an ArUco-framed keyboard, closing the loop on the camera.
+
+1. Look: find the four markers and solve the keyboard's 3D pose.
+2. Hover: send the arm near the key using that pose.
+3. Align: on every frame, measure where the finger will land and where the key is, both in the
+   same image, and let the PI loop close the gap. Camera mounting errors shift both, so they cancel.
+4. Press: the linear actuator extends along the tool axis while the arm holds still.
+"""
+import json
+import math
+import threading
+import time
+
+import cv2
+from cv_bridge import CvBridge
+import numpy as np
+import rclpy
+from rclpy.executors import MultiThreadedExecutor
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from rclpy.time import Time
+from sensor_msgs.msg import CameraInfo, Image
+from std_msgs.msg import Float64MultiArray, String
+import tf2_ros
+from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
+
+from zed_aruco.pi_align import KP, PIAlign
+
+BASE, CAMERA, TIP = 'base', 'camera_optical_frame', 'finger_tip'
+LOOK = (0.42, 0.0, 0.32)     # arm goal for the look pose: all four markers visible, gripper clear
+LOOK_PITCH = -15.0
+TIP_AHEAD = 0.208            # tip is roughly this far past the IK goal point
+STANDOFF = 0.020             # finger travel from hover to the key surface
+DEPTH = 0.004                # extra travel past the key surface; a switch trips at about 2 mm
+HOLD = 0.1                   # seconds held down
+HOVER_TOL = 0.0015
+MAX_CORRECTIONS = 8
+ALIGN_TOL = 0.0015           # finger-to-key distance, measured in the image
+ALIGN_CYCLES = 4             # consecutive frames inside the tolerance before pressing
+ALIGN_TIMEOUT = 15.0
+FINGER_RADIUS, FINGER_LENGTH = 0.004, 0.06
+FINGER_HSV = (3, 90, 60), (22, 255, 255)   # orange tip
+
+
+class TypingError(Exception):
+    pass
+
+
+def to_matrix(tf):
+    q, t = tf.transform.rotation, tf.transform.translation
+    x, y, z, w = q.x, q.y, q.z, q.w
+    m = np.eye(4)
+    m[:3, :3] = [[1-2*(y*y+z*z), 2*(x*y-z*w), 2*(x*z+y*w)],
+                 [2*(x*y+z*w), 1-2*(x*x+z*z), 2*(y*z-x*w)],
+                 [2*(x*z-y*w), 2*(y*z+x*w), 1-2*(x*x+y*y)]]
+    m[:3, 3] = [t.x, t.y, t.z]
+    return m
+
+
+class KeyTyper(Node):
+    def __init__(self):
+        super().__init__('key_typer')
+        self.declare_parameter('keymap', '')
+        self.declare_parameter('visual_servo', True)
+        self.visual_servo = self.get_parameter('visual_servo').value
+        self.declare_parameter('kp', KP)
+        self.kp = self.get_parameter('kp').value
+        with open(self.get_parameter('keymap').value) as f:
+            k = json.load(f)
+        self.keys, h = k['keys'], k['marker_size'] / 2
+        self.corners_3d = np.array([[x+a*h, y+b*h, 0] for x, y in k['marker_centers']
+                                    for a, b in ((-1, -1), (1, -1), (1, 1), (-1, 1))])
+        self.dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+        self.detector = cv2.aruco.DetectorParameters_create()
+        self.detector.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+        self.detector.perspectiveRemovePixelPerCell = 8   # default 4 loses small markers
+        self.bridge, self.image, self.K, self.word = CvBridge(), None, None, None
+        self.buf = tf2_ros.Buffer()
+        tf2_ros.TransformListener(self.buf, self)
+        self.goal_pub = self.create_publisher(Float64MultiArray, '/goal', 10)
+        self.finger_pub = self.create_publisher(JointTrajectory, '/finger_controller/joint_trajectory', 10)
+        self.status_pub = self.create_publisher(String, '/keyboard/typing_status', 10)
+        self.create_subscription(Image, '/zed/image', self.on_image, qos_profile_sensor_data)
+        self.create_subscription(CameraInfo, '/zed/camera_info', self.on_info, qos_profile_sensor_data)
+        self.create_subscription(String, '/keyboard/launch_key', self.on_word, 10)
+
+    def on_image(self, m):
+        self.image = m
+
+    def on_info(self, m):
+        self.K = np.array(m.k).reshape(3, 3)
+
+    def on_word(self, m):
+        self.word = m.data.lower()
+
+    def status(self, s):
+        self.status_pub.publish(String(data=s))
+
+    def tf(self, frame, stamp=None):
+        return to_matrix(self.buf.lookup_transform(BASE, frame, stamp or Time()))
+
+    def move(self, goal, pitch_deg=0.0):
+        self.goal_pub.publish(Float64MultiArray(data=[float(v) for v in goal] + [0.0, pitch_deg]))
+
+    def settle(self, frame, timeout=6.0):
+        """Wait until the frame stops moving; return its pose."""
+        time.sleep(0.25)
+        last, still, end = self.tf(frame), 0, time.time() + timeout
+        while time.time() < end:
+            time.sleep(0.05)
+            now = self.tf(frame)
+            still = still + 1 if np.linalg.norm(now[:3, 3]-last[:3, 3]) < 1e-4 else 0
+            last = now
+            if still >= 4:
+                return now
+        raise TypingError('arm did not settle')
+
+    def finger(self, extension):
+        p = JointTrajectoryPoint(positions=[float(extension)])
+        p.time_from_start.nanosec = 250_000_000
+        self.finger_pub.publish(JointTrajectory(joint_names=['finger_joint'], points=[p]))
+
+    def finger_to(self, extension, home, tol=0.001, timeout=3.0):
+        """Move the finger and wait until it is measured there. Never assume it moved."""
+        self.finger(extension)
+        end = time.time() + timeout
+        while time.time() < end:
+            out = float(home[:3, 2] @ (self.tf(TIP)[:3, 3] - home[:3, 3]))
+            if abs(out - extension) < tol:
+                return
+            time.sleep(0.01)
+        raise TypingError(f'finger at {1000*out:.0f} mm, wanted {1000*extension:.0f} mm')
+
+    def board_in_camera(self, gray):
+        """Return (keyboard pose in the camera frame or None, number of markers seen)."""
+        corners, ids, _ = cv2.aruco.detectMarkers(gray, self.dictionary, parameters=self.detector)
+        found = {} if ids is None else {int(i): c.reshape(4, 2) for i, c in zip(ids.ravel(), corners)}
+        use = [i for i in range(4) if i in found]
+        if len(use) < 3:
+            return None, len(use)
+        px = np.concatenate([found[i] for i in use]).astype(np.float64)
+        pts = np.concatenate([self.corners_3d[4*i:4*i+4] for i in use])
+        ok, r, t = cv2.solvePnP(pts, px, self.K, None)
+        if not ok:
+            return None, len(use)
+        cam = np.eye(4)
+        cam[:3, :3], cam[:3, 3] = cv2.Rodrigues(r)[0], t.ravel()
+        return cam, len(use)
+
+    def project(self, p):
+        q = self.K @ p
+        return q[:2] / q[2]
+
+    def tip_in_camera(self, bgr, model):
+        """Correct the modelled fingertip position with where the image really shows it, or None.
+
+        Draw the finger where the model expects it, find the orange one, and compare the same
+        point (the far end) in both. The distance to the tip comes from the model.
+        """
+        tip, axis = model[:3, 3], model[:3, 2]
+        rim = [tip + FINGER_RADIUS*(math.cos(a)*model[:3, 0] + math.sin(a)*model[:3, 1]) - b*axis
+               for a in np.linspace(0, 2*math.pi, 24) for b in (0, FINGER_LENGTH)]
+        rim = np.array([self.project(p) for p in rim])
+        lo = np.maximum(rim.min(0) - 60, 0).astype(int)
+        hi = np.minimum(rim.max(0) + 60, (bgr.shape[1], bgr.shape[0])).astype(int)
+        if (hi - lo < 20).any():
+            return None
+        roi = cv2.cvtColor(bgr[lo[1]:hi[1], lo[0]:hi[0]], cv2.COLOR_BGR2HSV)
+        seen = cv2.inRange(roi, *FINGER_HSV)
+        n, labels, stats, _ = cv2.connectedComponentsWithStats(seen)
+        if n < 2:
+            return None
+        big = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        drawn = np.zeros_like(seen)
+        cv2.fillConvexPoly(drawn, cv2.convexHull((rim - lo).round().astype(np.int32)), 255)
+        if not 0.5 < stats[big, cv2.CC_STAT_AREA] / cv2.countNonZero(drawn) < 1.5:
+            return None
+        along = self.project(tip) - self.project(tip - 0.03*axis)
+        along /= np.linalg.norm(along)
+        across = np.array([-along[1], along[0]])
+
+        def far_end(mask):
+            pts = np.argwhere(mask)[:, ::-1].astype(float)
+            u, v = pts @ along, pts @ across
+            v = v[u > u.max() - 12]
+            return u.max() * along + (v.min() + v.max()) / 2 * across
+
+        px = self.project(tip) + far_end(labels == big) - far_end(drawn > 0)
+        ray = np.linalg.solve(self.K, [px[0], px[1], 1.0])
+        return ray / np.linalg.norm(ray) * np.linalg.norm(tip)
+
+    def tip_model(self, stamp):
+        """Modelled finger pose in the camera frame when the image was taken."""
+        end = time.time() + 0.5
+        while True:
+            try:
+                return to_matrix(self.buf.lookup_transform(CAMERA, TIP, Time.from_msg(stamp)))
+            except tf2_ros.ExtrapolationException:
+                if time.time() > end:
+                    return None
+                time.sleep(0.005)
+
+    def align(self, goal, label):
+        """PI loop on the camera. Return the distance from the tip to the panel once aligned."""
+        pi, inside, seen = PIAlign(self.kp), 0, self.image.header.stamp
+        key, trace, lost, end = np.array(self.keys[label][:2]), [], 0, time.time() + ALIGN_TIMEOUT
+        while time.time() < end:
+            m = self.image
+            if m.header.stamp == seen:
+                time.sleep(0.005)
+                continue
+            seen = m.header.stamp
+            bgr = self.bridge.imgmsg_to_cv2(m, 'bgr8')
+            board, _ = self.board_in_camera(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY))
+            model = self.tip_model(seen)
+            tip = None if board is None or model is None else self.tip_in_camera(bgr, model)
+            if tip is None:          # never move or press on a frame that does not show both
+                inside, lost = 0, lost + 1
+                continue
+            axis, normal = model[:3, 2], board[:3, 2]
+            gap = normal @ (board[:3, 3] - tip) / (normal @ axis)
+            land = (board[:3, :3].T @ (tip + gap*axis - board[:3, 3]))[:2]
+            error = key - land
+            trace.append(round(1000*float(np.linalg.norm(error)), 1))
+            inside = inside + 1 if np.linalg.norm(error) < ALIGN_TOL else 0
+            if inside >= ALIGN_CYCLES:
+                self.get_logger().info(f'{label}: error per frame {trace} mm, lost {lost}, gap {1000*gap:.1f} mm')
+                return gap
+            dx, dy = pi.step(error, seen.sec + seen.nanosec*1e-9)
+            to_base = self.tf(CAMERA)[:3, :3]
+            if dx or dy:
+                goal = goal + to_base @ (board[:3, :2] @ [dx, dy])
+                self.move(goal)
+        raise TypingError(f'could not align with {label}: error per frame {trace[-8:]} mm, {lost} frames lost')
+
+    def look(self, frames=3):
+        """Return the keyboard pose in the arm base frame, averaged over fresh images."""
+        poses, seen, end = [], self.image.header.stamp, time.time() + 6.0
+        best = 0
+        while len(poses) < frames and time.time() < end:
+            m = self.image
+            if m.header.stamp == seen:
+                time.sleep(0.02)
+                continue
+            seen = m.header.stamp
+            cam, n = self.board_in_camera(self.bridge.imgmsg_to_cv2(m, 'mono8'))
+            best = max(best, n)
+            if cam is not None:
+                poses.append(self.tf(CAMERA) @ cam)
+        if not poses:
+            raise TypingError(f'keyboard not found, best frame had {best}/4 markers')
+        pose = np.mean(poses, axis=0)
+        u, _, v = np.linalg.svd(pose[:3, :3])
+        pose[:3, :3] = u @ v
+        return pose
+
+    def press(self, board, label):
+        x, y = self.keys[label][:2]
+        key = (board @ [x, y, 0, 1])[:3]
+        r = math.hypot(key[0], key[1])
+        scale = (r - TIP_AHEAD - STANDOFF) / r
+        goal = np.array([key[0]*scale, key[1]*scale, key[2]])
+        for _ in range(MAX_CORRECTIONS):
+            self.move(goal)
+            tip = self.settle(TIP)
+            # The finger moves along the tool axis, so hover on that line through the key.
+            miss = key - STANDOFF * tip[:3, 2] - tip[:3, 3]
+            if np.linalg.norm(miss) < (0.005 if self.visual_servo else HOVER_TOL):
+                break
+            goal = goal + miss
+        else:
+            raise TypingError(f'could not reach {label}: {1000*np.linalg.norm(miss):.1f} mm off')
+        gap = STANDOFF
+        if self.visual_servo:
+            gap = self.align(goal, label)
+            tip = self.settle(TIP)
+            if not 0.005 < gap < 0.045:
+                raise TypingError(f'panel is {1000*gap:.0f} mm from the finger')
+            # Remember where the key really was, so the next key starts close.
+            board[:3, 3] += tip[:3, 3] + gap*tip[:3, 2] - key
+        self.finger_to(gap + DEPTH, tip, tol=0.0003)
+        time.sleep(HOLD)
+        self.finger_to(0.0, tip)
+
+    def type_word(self, word):
+        self.finger(0.0)
+        self.move(LOOK, LOOK_PITCH)
+        self.settle(CAMERA)
+        board = self.look()
+        for c in word:
+            self.press(board, c)
+
+    def work(self):
+        while rclpy.ok() and not (self.image and self.K is not None and self.buf.can_transform(BASE, TIP, Time())):
+            time.sleep(0.2)
+        while rclpy.ok():
+            word, self.word = self.word, None
+            if word is None:
+                self.status('ready')
+                time.sleep(0.1)
+                continue
+            try:
+                self.type_word(word)
+                self.status('done')
+            except (TypingError, tf2_ros.TransformException) as e:
+                self.status(f'fail: {e}')
+            time.sleep(0.3)
+
+
+def main():
+    rclpy.init()
+    node = KeyTyper()
+    threading.Thread(target=node.work, daemon=True).start()
+    ex = MultiThreadedExecutor(3)
+    ex.add_node(node)
+    ex.spin()
+
+
+if __name__ == '__main__':
+    main()
