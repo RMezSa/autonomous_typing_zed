@@ -1,6 +1,7 @@
 """Types a launch key on an ArUco-framed keyboard, closing the loop on the camera.
 
-1. Look: find the four markers and solve the keyboard's 3D pose.
+1. Look: the markers show roughly where the keyboard is, and matching a photo of the keyboard shows
+   exactly where. Then measure where each marker really is, because the rules do not say.
 2. Hover: send the arm near the key using that pose.
 3. Align: on every frame, measure where the finger will land and where the key is, both in the
    same image, and let the PI loop close the gap. Camera mounting errors shift both, so they cancel.
@@ -25,6 +26,7 @@ from std_msgs.msg import Bool, Float64MultiArray, String
 import tf2_ros
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
+from zed_aruco.find_keyboard import MIN_SCORE, find, measure_markers
 from zed_aruco.pi_align import KI_PER_SEC, KP, PIAlign
 
 BASE, CAMERA, TIP = 'base', 'camera_optical_frame', 'finger_tip'
@@ -71,6 +73,8 @@ class KeyTyper(Node):
         self.declare_parameter('contact_sensor', True)   # False: push a fixed distance, unconfirmed
         self.contact_sensor = self.get_parameter('contact_sensor').value
         self.contact = False
+        self.declare_parameter('save_look', '')          # write the image used to find the keyboard here
+        self.save_look = self.get_parameter('save_look').value
         self.declare_parameter('kp', KP)
         self.declare_parameter('ki', KI_PER_SEC)
         self.declare_parameter('compensate_delay', True)
@@ -78,9 +82,9 @@ class KeyTyper(Node):
         self.compensate_delay = self.get_parameter('compensate_delay').value
         with open(self.get_parameter('keymap').value) as f:
             k = json.load(f)
-        self.keys, h = k['keys'], k['marker_size'] / 2
-        self.corners_3d = np.array([[x+a*h, y+b*h, 0] for x, y in k['marker_centers']
-                                    for a, b in ((-1, -1), (1, -1), (1, 1), (-1, 1))])
+        self.keys, self.case, self.marker_size = k['keys'], k['case'], k['marker_size']
+        self.face = cv2.imread(k['face'], cv2.IMREAD_GRAYSCALE)   # straight photo of the keyboard, 1 px per mm
+        self.markers = {}    # marker number: its 4 corners in the keyboard frame, measured in look()
         self.dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
         self.detector = cv2.aruco.DetectorParameters_create()
         self.detector.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
@@ -147,15 +151,18 @@ class KeyTyper(Node):
             time.sleep(0.01)
         raise TypingError(f'finger at {1000*out:.0f} mm, wanted {1000*extension:.0f} mm')
 
-    def board_in_camera(self, gray):
-        """Return (keyboard pose in the camera frame or None, number of markers seen)."""
+    def find_markers(self, gray):
         corners, ids, _ = cv2.aruco.detectMarkers(gray, self.dictionary, parameters=self.detector)
-        found = {} if ids is None else {int(i): c.reshape(4, 2) for i, c in zip(ids.ravel(), corners)}
-        use = [i for i in range(4) if i in found]
+        return {} if ids is None else {int(i): c.reshape(4, 2) for i, c in zip(ids.ravel(), corners)}
+
+    def board_in_camera(self, gray):
+        """Return (keyboard pose in the camera frame or None, number of known markers seen)."""
+        found = self.find_markers(gray)
+        use = [i for i in self.markers if i in found]
         if len(use) < 3:
             return None, len(use)
         px = np.concatenate([found[i] for i in use]).astype(np.float64)
-        pts = np.concatenate([self.corners_3d[4*i:4*i+4] for i in use])
+        pts = np.concatenate([self.markers[i] for i in use])
         ok, r, t = cv2.solvePnP(pts, px, self.K, None)
         if not ok:
             return None, len(use)
@@ -294,22 +301,33 @@ class KeyTyper(Node):
         raise TypingError(f'no contact with {label}, pushed {1000*(far - gap):.0f} mm past where it should be')
 
     def look(self, frames=3):
-        """Return the keyboard pose in the arm base frame, averaged over fresh images."""
-        poses, seen, end = [], self.image.header.stamp, time.time() + 6.0
-        best = 0
-        while len(poses) < frames and time.time() < end:
+        """Measure where the markers are and return the keyboard pose in the arm base frame."""
+        maps, images, seen, end = [], [], self.image.header.stamp, time.time() + 6.0
+        most, score = 0, 0.0
+        while len(maps) < frames and time.time() < end:
             m = self.image
             if m.header.stamp == seen:
                 time.sleep(0.02)
                 continue
             seen = m.header.stamp
-            cam, n = self.board_in_camera(self.bridge.imgmsg_to_cv2(m, 'mono8'))
-            best = max(best, n)
-            if cam is not None:
-                poses.append(self.tf(CAMERA) @ cam)
-        if not poses:
-            raise TypingError(f'keyboard not found, best frame had {best}/4 markers')
-        pose = np.mean(poses, axis=0)
+            gray = self.bridge.imgmsg_to_cv2(m, 'mono8')
+            if self.save_look:
+                cv2.imwrite(self.save_look, gray)
+            found = self.find_markers(gray)
+            most = max(most, len(found))
+            if len(found) not in (3, 4):
+                continue
+            H, s = find(gray, list(found.values()), self.face, self.case, self.K, self.marker_size)
+            score = max(score, s)
+            if H is not None and s >= MIN_SCORE and (not maps or maps[0].keys() == found.keys()):
+                maps.append(measure_markers(H, found))
+                images.append(gray)
+        if not maps:
+            raise TypingError(f'keyboard not found: saw {most} markers, photo match {score:.2f}')
+        self.markers = {i: np.mean([p[i] for p in maps], axis=0) for i in maps[0]}
+        where = {i: (1000*c.mean(0)[:2]).round(1).tolist() for i, c in self.markers.items()}
+        self.get_logger().info(f'keyboard found, photo match {score:.2f}, markers at {where} mm')
+        pose = np.mean([self.tf(CAMERA) @ self.board_in_camera(g)[0] for g in images], axis=0)
         u, _, v = np.linalg.svd(pose[:3, :3])
         pose[:3, :3] = u @ v
         return pose
