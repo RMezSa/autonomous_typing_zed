@@ -269,6 +269,13 @@ class ArmNode : public rclcpp::Node {
             max_abs_delta = std::max(max_abs_delta, std::abs(delta[i]));
         }
         if (max_abs_delta < kTargetReachedTolDeg) {
+            // Send the last fraction of a degree too: 0.5 deg at the shoulder is about
+            // 6 mm at the fingertip, a third of a key.
+            if (max_abs_delta > 1e-6) {
+                publishJointsRaw(target);
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                last_published_deg_ = target;
+            }
             // Commanded pose converged. Promote to "at_target" only if joint feedback
             // confirms (or is unavailable/stale, in which case we trust the commanded
             // pose).
