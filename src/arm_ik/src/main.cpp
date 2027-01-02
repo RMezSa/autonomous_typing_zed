@@ -1,6 +1,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/empty.hpp>
 #include <std_msgs/msg/float64.hpp>
 #include <std_msgs/msg/int32.hpp>
 #include <std_msgs/msg/string.hpp>
@@ -9,6 +10,7 @@
 #include <typing_interfaces/action/execute_key.hpp>
 #include <atomic>
 #include <cmath>
+#include <deque>
 #include <algorithm>
 #include <array>
 #include <functional>
@@ -36,6 +38,17 @@ class ArmNode : public rclcpp::Node {
         // catches up, so this only affects how quickly "arrived" trips after the interp
         // finishes ramping.
         static constexpr double kArrivalFeedbackTolDeg = 2.0;
+
+        // Protections for autonomous typing (see guard()). Loose on purpose: with no new orders the arm
+        // stays put anyway, and a short hiccup must not cost an attempt. The patience parameter
+        // multiplies them all. Only the operator and the joystick stop it at once.
+        static constexpr double kAliveSec = 2.0;        // the typing program must be heard this often
+        static constexpr double kFeedbackSec = 2.0;     // and the joints too, once they have been heard
+        static constexpr double kModeSec = 1.0;         // manual control counts while it was heard this recently
+        static constexpr double kLagSec = 1.5;          // motors run late, but no more than this
+        static constexpr double kBlockedDeg = 5.0;      // a joint this far from every order of that time...
+        static constexpr double kBlockedSec = 1.0;      // ...for this long has hit something or is stuck
+        static constexpr double kFingerSec = 8.0;       // longest single push of the finger
 
         ArmNode() : Node("arm_node") {
             pub_q1_ = this->create_publisher<std_msgs::msg::Float64>("arm_teleop/joint1", 1);
@@ -99,6 +112,22 @@ class ArmNode : public rclcpp::Node {
                 std::bind(&ArmNode::publishDebugStatus, this)
             );
 
+            // Off by default: nothing moves until the operator sends /keyboard/go true.
+            this->declare_parameter("require_go", true);
+            require_go_ = this->get_parameter("require_go").as_bool();
+            this->declare_parameter("patience", 1.0);
+            patience_ = this->get_parameter("patience").as_double();
+            finger_pub_ = this->create_publisher<std_msgs::msg::Float64>("/arm_teleop/linear_actuator", 10);
+            safety_pub_ = this->create_publisher<std_msgs::msg::String>("/keyboard/safety", 10);
+            sub_go_ = this->create_subscription<std_msgs::msg::Bool>("/keyboard/go", 10,
+                [this](const std_msgs::msg::Bool::SharedPtr m) { onGo(m->data); });
+            sub_alive_ = this->create_subscription<std_msgs::msg::Empty>("/keyboard/alive", 10,
+                [this](const std_msgs::msg::Empty::SharedPtr) { alive_time_ = nowSec(); });
+            sub_mode_ = this->create_subscription<std_msgs::msg::String>("/arm_mode/current", 10,
+                [this](const std_msgs::msg::String::SharedPtr m) { manual_mode_ = m->data; mode_time_ = nowSec(); });
+            sub_finger_ = this->create_subscription<std_msgs::msg::Float64>("/keyboard/finger", 10,
+                [this](const std_msgs::msg::Float64::SharedPtr m) { onFinger(m->data); });
+
             interp_timer_ = this->create_wall_timer(
                 std::chrono::milliseconds(static_cast<int>(1000.0 / kInterpRateHz)),
                 std::bind(&ArmNode::tickInterpolator, this)
@@ -112,6 +141,112 @@ class ArmNode : public rclcpp::Node {
         }
 
     private:
+        double nowSec() { return this->get_clock()->now().seconds(); }
+
+        bool manualIsOn() { return nowSec() - mode_time_ < kModeSec && manual_mode_ != "idle"; }
+
+        // The operator's only button. After any stop it has to be sent false and then true again.
+        void onGo(bool go) {
+            const bool pressed = go && !go_button_;
+            go_button_ = go;
+            if (!go) {
+                if (go_) stop("the operator stopped it", false);
+                return;
+            }
+            if (!pressed) return;
+            if (manualIsOn()) { stop_reason_ = "manual control is on"; return; }
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            // Start from where the arm really is: somebody may have moved it by hand since the last time.
+            if (joint_state_valid_ && nowSec() - last_joint_state_time_ < kFeedbackSec) {
+                for (size_t i = 0; i < 5; ++i) {
+                    if (joint_state_index_valid_[i]) last_published_deg_[i] = joint_state_deg_[i];
+                }
+            }
+            target_valid_ = false;
+            finger_ = 0.0;
+            alive_time_ = nowSec();
+            blocked_since_ = -1.0;
+            orders_.clear();
+            go_ = true;
+            RCLCPP_INFO(this->get_logger(), "GO: autonomous typing may move the arm");
+        }
+
+        // Freeze. The motors stay on and hold the arm, because without power it could fall.
+        // give_in: hold where the arm is and not where it was sent, or it keeps pushing what it hit.
+        void stop(const std::string &why, bool give_in) {
+            go_ = false;
+            stop_reason_ = why;
+            stop_time_ = nowSec();
+            finger_ = 0.0;
+            std::array<double, 5> hold;
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                if (give_in) {
+                    for (size_t i = 0; i < 5; ++i) {
+                        if (joint_state_index_valid_[i]) last_published_deg_[i] = joint_state_deg_[i];
+                    }
+                }
+                hold = last_published_deg_;
+                target_valid_ = false;
+            }
+            if (give_in) publishJointsRaw(hold);
+            RCLCPP_WARN(this->get_logger(), "STOPPED: %s", why.c_str());
+        }
+
+        void onFinger(double order) {
+            if (!go_) return;
+            order = order > 0.5 ? 1.0 : order < -0.5 ? -1.0 : 0.0;
+            if (order != finger_) finger_since_ = nowSec();
+            finger_ = order;
+        }
+
+        // Runs on every tick, here and not in the typing program, so it works when that one hangs.
+        // Returns whether the arm may move.
+        bool guard() {
+            if (!require_go_) return true;
+            const double now = nowSec();
+            if (go_) {
+                double off = 0.0;
+                size_t worst = 0;
+                bool feedback_lost;
+                {
+                    std::lock_guard<std::mutex> lock(state_mutex_);
+                    feedback_lost = joint_state_valid_ && now - last_joint_state_time_ > kFeedbackSec * patience_;
+                    orders_.push_back({now, last_published_deg_});
+                    while (now - orders_.front().first > kLagSec * patience_) orders_.pop_front();
+                    for (size_t i = 0; i < 5; ++i) {
+                        if (!joint_state_index_valid_[i]) continue;
+                        double low = 1e9, high = -1e9;
+                        for (const auto &o : orders_) {
+                            low = std::min(low, o.second[i]);
+                            high = std::max(high, o.second[i]);
+                        }
+                        const double d = std::max(low - joint_state_deg_[i], joint_state_deg_[i] - high);
+                        if (d > off) { off = d; worst = i; }
+                    }
+                }
+                if (off < kBlockedDeg) blocked_since_ = -1.0;
+                else if (blocked_since_ < 0.0) blocked_since_ = now;
+
+                if (now - alive_time_ > kAliveSec * patience_) stop("the typing program or the camera went quiet", false);
+                else if (manualIsOn()) stop("manual control was turned on", false);
+                else if (feedback_lost) stop("the joints stopped answering", false);
+                else if (blocked_since_ > 0.0 && now - blocked_since_ > kBlockedSec * patience_) stop("the arm is blocked: joint " + std::to_string(worst + 1) + " is " +
+                                          std::to_string(static_cast<int>(off)) + " degrees from its order", true);
+                else if (finger_ > 0.0 && now - finger_since_ > kFingerSec * patience_) stop("the finger pushed for too long", false);
+            }
+            // While stopped, say stop for a second and then leave the finger to manual control.
+            if (go_ || now - stop_time_ < 1.0) {
+                std_msgs::msg::Float64 m;
+                m.data = finger_;
+                finger_pub_->publish(m);
+            }
+            std_msgs::msg::String s;
+            s.data = go_ ? "go" : "stopped: " + stop_reason_;
+            safety_pub_->publish(s);
+            return go_;
+        }
+
         static double radToDeg(double r) {
             return r * (180.0 / M_PI);
         }
@@ -202,6 +337,7 @@ class ArmNode : public rclcpp::Node {
     }
 
     void setTarget(double q1, double q2, double q3, double q4, double q5) {
+        if (require_go_ && !go_) return;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             target_deg_[0] = q1;
@@ -244,6 +380,7 @@ class ArmNode : public rclcpp::Node {
     // Steps last_published_deg_ toward target_deg_ with per-tick proportional clamping.
     // Proportional (not per-joint independent) preserves the joint-space straight line.
     void tickInterpolator() {
+        if (!guard()) return;
         std::array<double, 5> target;
         std::array<double, 5> last;
         bool valid;
@@ -459,6 +596,21 @@ class ArmNode : public rclcpp::Node {
     double gz_ = 0.35;
     double groll_ = 0.0;
     double gpitch_ = 0.0;
+
+    // One executor thread runs every callback, so these need no lock.
+    bool require_go_ = true, go_button_ = false;
+    double patience_ = 1.0;
+    std::atomic<bool> go_{false};
+    std::string stop_reason_ = "not started", manual_mode_ = "idle";
+    double alive_time_ = 0.0, mode_time_ = -1e9, stop_time_ = -1e9, blocked_since_ = -1.0;
+    double finger_ = 0.0, finger_since_ = 0.0;
+    std::deque<std::pair<double, std::array<double, 5>>> orders_;   // the last kLagSec of joint orders
+    rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr finger_pub_;
+    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr safety_pub_;
+    rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr sub_go_;
+    rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr sub_alive_;
+    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr sub_mode_;
+    rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr sub_finger_;
 
     bool kb_home_set_ = false;
     double kb_home_x_ = 0.15;

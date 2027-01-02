@@ -7,6 +7,10 @@
    same image, and let the PI loop close the gap. Camera mounting errors shift both, so they cancel.
 4. Press: the arm holds still and the linear actuator extends until the fingertip feels the key.
    No contact means the key was not typed, and the word fails.
+
+The actuator only understands out, in and stop, and nothing tells where it is. So it goes out until
+contact or for a limited time, comes back for longer than it went out, and the camera checks it is in.
+The arm node decides if anything may move (/keyboard/safety); this program only asks.
 """
 from collections import deque
 import json
@@ -24,9 +28,8 @@ from rclpy.qos import qos_profile_sensor_data
 from rclpy.duration import Duration
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image
-from std_msgs.msg import Bool, Float64MultiArray, String
+from std_msgs.msg import Bool, Empty, Float64, Float64MultiArray, String
 import tf2_ros
-from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
 from zed_aruco.find_keyboard import KeyboardTracker, find, pose_from_homography
 from zed_aruco.pi_align import KI_PER_SEC, KP, PIAlign
@@ -37,25 +40,29 @@ BASE, CAMERA, TIP = 'base', 'camera_optical_frame', 'finger_tip'
 LOOKS = (((0.42, 0.0, 0.20), 30.0),      # low, looking slightly up
          ((0.36, 0.0, 0.32), 0.0),       # farther back, looking down
          ((0.42, 0.0, 0.28), 20.0))      # level with the keyboard
-LOOK_TIME = 2.5              # seconds to try at each place
+LOOK_TIME = 5.0              # seconds to try at each place
 FACING_ARM = np.array([[0., 0, 1], [-1, 0, 0], [0, -1, 0]])   # upright keyboard in front of the arm, in the base frame
 TIP_AHEAD = 0.208            # tip is roughly this far past the IK goal point
 GLIDE_SPEED = 0.25          # m/s, average, for the moves between keys
 GLIDE_MIN = 0.4             # seconds. Longer than one swing of the arm, so that starting and stopping do not shake it
+TOO_CLOSE = 0.004            # m. Closer than this to the keys with the finger in: back off and look again
 STANDOFF = 0.020             # finger travel from hover to the key surface
-DEPTH = 0.004                # extra travel past the key surface; a switch trips at about 2 mm
+DEPTH = 0.004                # extra travel past the key surface without a contact sensor
+FINGER_SPEED = 0.020         # m/s, a guess. Measure it on the real actuator
+FINGER_SLACK = 1.5           # keep pushing this much longer than that speed says, in case it is slower
+RELEASE = 1.5                # seconds for the contact sensor to let go
 HOLD = 0.1                   # seconds held down
-SLOW_FROM = 0.008            # slow down this far before the expected surface
 SEARCH = 0.015               # keep looking for contact this far past it
-SEARCH_SPEED = 0.03          # m/s
 FINGER_MAX = 0.055
 HOVER_TOL = 0.0015
 MAX_CORRECTIONS = 8
 ALIGN_TOL = 0.0015           # finger-to-key distance, measured in the image
 ALIGN_HOLD = 0.3             # seconds inside the tolerance before pressing. The arm can swing 3 to 4 times a
                              # second with its joints still, so a shorter time can catch it passing by
-ALIGN_TIMEOUT = 15.0
-LOST_FOR = 1.5               # seconds without seeing the keyboard or the fingertip before looking again
+ALIGN_TIMEOUT = 30.0
+ALIGN_TOL_MAX = 0.004        # if it cannot hold ALIGN_TOL, accept a little more as time passes. A key is 8 mm each way
+ALIGN_PATIENCE = 5.0         # seconds before starting to accept more, and then to reach ALIGN_TOL_MAX
+LOST_FOR = 3.0               # seconds without seeing the keyboard or the fingertip before looking again
 RETRIES = 2                  # times to look again for one key
 JUST_SEEN = 0.1              # seconds a sighting of the keyboard limits where it can be now
 FINGER_RADIUS, FINGER_LENGTH = 0.004, 0.06
@@ -74,6 +81,10 @@ def orange(bgr):
 
 class TypingError(Exception):
     pass
+
+
+class Stopped(TypingError):
+    """The arm node froze everything."""
 
 
 class NotAligned(TypingError):
@@ -104,7 +115,7 @@ class KeyTyper(Node):
         self.save_look = self.get_parameter('save_look').value
         # For vision_view, the program that draws what this one sees. Nothing here depends on it.
         self.phase, self.target, self.found = 'waiting for a word', None, None
-        self.asked, self.typed, self.count = '', '', 0
+        self.asked, self.typed, self.count, self.moved_last = '', '', 0, False     # moved_last: the last word ended well
         self.vision_pub = self.create_publisher(String, '/keyboard/vision_state', 2)
         self.create_timer(0.1, self.tell)
         self.declare_parameter('kp', KP)
@@ -127,7 +138,11 @@ class KeyTyper(Node):
         self.buf = tf2_ros.Buffer()
         tf2_ros.TransformListener(self.buf, self)
         self.goal_pub = self.create_publisher(Float64MultiArray, '/goal', 10)
-        self.finger_pub = self.create_publisher(JointTrajectory, '/finger_controller/joint_trajectory', 10)
+        self.finger_pub = self.create_publisher(Float64, '/keyboard/finger', 10)
+        self.safety, self.safety_time, self.image_time, self.finger_out = 'no arm node', 0.0, 0.0, None
+        self.create_subscription(String, '/keyboard/safety', self.on_safety, 10)
+        self.alive_pub = self.create_publisher(Empty, '/keyboard/alive', 10)
+        self.create_timer(0.1, self.alive)
         self.status_pub = self.create_publisher(String, '/keyboard/typing_status', 10)
         self.create_subscription(Image, '/zed/image', self.on_image, qos_profile_sensor_data)
         self.create_subscription(CameraInfo, '/zed/camera_info', self.on_info, qos_profile_sensor_data)
@@ -135,7 +150,31 @@ class KeyTyper(Node):
         self.create_subscription(Bool, '/keyboard/contact_pressed', self.on_contact, 10)
 
     def on_image(self, m):
-        self.image = m
+        self.image, self.image_time = m, time.time()
+
+    def on_safety(self, m):
+        self.safety, self.safety_time = m.data, time.time()
+
+    def alive(self):
+        """Tell the arm node that this program runs and still sees. When it stops hearing it, it freezes."""
+        if time.time() - self.image_time < 1.0:
+            self.alive_pub.publish(Empty())
+
+    def check(self):
+        if time.time() - self.safety_time > 2.0:
+            raise Stopped('the arm node is silent')
+        if self.safety != 'go':
+            raise Stopped(self.safety)
+
+    def wait(self, seconds):
+        """Sleep, unless everything was stopped. Every wait while typing goes through here."""
+        end = time.time() + seconds
+        while True:
+            self.check()
+            left = end - time.time()
+            if left <= 0:
+                return
+            time.sleep(min(left, 0.02))
 
     def on_info(self, m):
         self.K = np.array(m.k).reshape(3, 3)
@@ -153,6 +192,7 @@ class KeyTyper(Node):
         return to_matrix(self.buf.lookup_transform(BASE, frame, stamp or Time()))
 
     def move(self, goal, pitch_deg=0.0):
+        self.check()
         self.at = np.array([*goal, pitch_deg], float)
         self.goal_pub.publish(Float64MultiArray(data=[float(v) for v in goal] + [0.0, float(pitch_deg)]))
 
@@ -164,15 +204,15 @@ class KeyTyper(Node):
             while (u := (time.time() - began) / seconds) < 1:
                 now = start + u*u*(3 - 2*u) * (end - start)
                 self.move(now[:3], now[3])
-                time.sleep(0.02)
+                self.wait(0.02)
         self.move(goal, pitch_deg)
 
-    def settle(self, frame, timeout=6.0):
+    def settle(self, frame, timeout=12.0):
         """Wait until the frame stops moving; return its pose."""
-        time.sleep(0.25)
+        self.wait(0.25)
         last, still, end = self.tf(frame), 0, time.time() + timeout
         while time.time() < end:
-            time.sleep(0.05)
+            self.wait(0.05)
             now = self.tf(frame)
             still = still + 1 if np.linalg.norm(now[:3, 3]-last[:3, 3]) < 1e-4 else 0
             last = now
@@ -180,22 +220,30 @@ class KeyTyper(Node):
                 return now
         raise TypingError('arm did not settle')
 
-    def finger(self, extension, seconds=0.25):
-        p = JointTrajectoryPoint(positions=[float(extension)])
-        p.time_from_start.sec = int(seconds)
-        p.time_from_start.nanosec = int((seconds % 1) * 1e9)
-        self.finger_pub.publish(JointTrajectory(joint_names=['finger_joint'], points=[p]))
+    def finger(self, order):
+        """1: out, -1: in, 0: stop."""
+        self.finger_pub.publish(Float64(data=float(order)))
 
-    def finger_to(self, extension, home, tol=0.001, timeout=3.0):
-        """Move the finger and wait until it is measured there. Never assume it moved."""
-        self.finger(extension)
-        end = time.time() + timeout
-        while time.time() < end:
-            out = float(home[:3, 2] @ (self.tf(TIP)[:3, 3] - home[:3, 3]))
-            if abs(out - extension) < tol:
+    def finger_in(self, seconds):
+        """Bring the finger in. Longer than needed does no harm: the actuator stops at its end."""
+        for extra in (0.0, 1.0, 1.0):
+            self.finger(-1)
+            self.wait(seconds + extra)
+            self.finger(0)
+            self.wait(0.15)
+            if not self.seen_out():
+                self.finger_out = False
                 return
-            time.sleep(0.01)
-        raise TypingError(f'finger at {1000*out:.0f} mm, wanted {1000*extension:.0f} mm')
+        raise TypingError('the finger did not come back in')
+
+    def seen_out(self):
+        """True if the camera clearly shows the fingertip away from where it is when it is in."""
+        if len(self.tip_offsets) < TIP_MIN:
+            return False
+        m = self.image
+        model = self.tip_model(m.header.stamp)
+        seen = None if model is None else self.tip_in_camera(self.bridge.imgmsg_to_cv2(m, 'bgr8'), model)
+        return seen is not None and np.linalg.norm(seen - model[:3, 3] - np.median(self.tip_offsets, axis=0)) > TIP_JUMP
 
     def find_markers(self, gray):
         corners, ids, _ = cv2.aruco.detectMarkers(gray, self.dictionary, parameters=self.detector)
@@ -320,7 +368,7 @@ class KeyTyper(Node):
         while time.time() < min(end, last_good + LOST_FOR):
             m, board, _ = self.track
             if m.header.stamp == seen:
-                time.sleep(0.003)
+                self.wait(0.003)
                 continue
             seen = m.header.stamp
             bgr = self.bridge.imgmsg_to_cv2(m, 'bgr8')
@@ -332,12 +380,16 @@ class KeyTyper(Node):
             last_good = time.time()
             axis, normal = model[:3, 2], board[:3, 2]
             gap = normal @ (board[:3, 3] - tip) / (normal @ axis)
+            if gap < TOO_CLOSE:
+                raise NotAligned(f'fingertip {1000*gap:.0f} mm from the keys while lining up with {label}')
             land = (board[:3, :3].T @ (tip + gap*axis - board[:3, 3]))[:2]
             error = key - land
             trace.append(round(1000*float(np.linalg.norm(error)), 1))
             self.target = {'key': label, 'land': land.tolist(), 'error': trace[-1]}
             now = seen.sec + seen.nanosec*1e-9
-            inside = (inside or now) if np.linalg.norm(error) < ALIGN_TOL else None
+            late = min(max(time.time() - began - ALIGN_PATIENCE, 0) / ALIGN_PATIENCE, 1)
+            tolerance = ALIGN_TOL + late*(ALIGN_TOL_MAX - ALIGN_TOL)
+            inside = (inside or now) if np.linalg.norm(error) < tolerance else None
             if inside and now - inside >= ALIGN_HOLD:
                 self.get_logger().info(f'{label}: error per frame {trace} mm, lost {lost}, gap {1000*gap:.1f} mm, took {time.time()-began:.1f} s')
                 return gap
@@ -353,28 +405,33 @@ class KeyTyper(Node):
         why = f', {lost} frames lost, last without the {blind}' if lost else ''
         raise NotAligned(f'could not align with {label}: error per frame {trace[-8:]} mm{why}')
 
-    def extension(self, home):
-        return float(home[:3, 2] @ (self.tf(TIP)[:3, 3] - home[:3, 3]))
+    def released(self):
+        """Give the contact sensor a moment to let go."""
+        end = time.time() + RELEASE
+        while self.contact and time.time() < end:
+            self.wait(0.02)
+        return not self.contact
 
-    def push_until_contact(self, gap, home, label):
-        """Extend until the fingertip feels the key. Return the extension at contact."""
-        if self.contact:
+    def push(self, gap, label):
+        """Push the key: out until the fingertip feels it, hold, and back in."""
+        if not self.released():
             raise TypingError(f'contact before pressing {label}: too close, or the sensor is stuck')
-        slow, far = max(0.0, gap - SLOW_FROM), min(gap + SEARCH, FINGER_MAX)
-        for target, seconds in ((slow, 0.2), (far, (far - slow) / SEARCH_SPEED)):
-            self.finger(target, seconds)
-            end = time.time() + 2*seconds + 0.5
-            while time.time() < end:
-                if self.contact:
-                    touched = self.extension(home)
-                    self.finger(touched, 0.05)
-                    time.sleep(HOLD)
-                    return touched
-                if abs(self.extension(home) - target) < 0.0005:
-                    break
-                time.sleep(0.002)
-        self.finger_to(0.0, home)
-        raise TypingError(f'no contact with {label}, pushed {1000*(far - gap):.0f} mm past where it should be')
+        reach = min(gap + (SEARCH if self.contact_sensor else DEPTH), FINGER_MAX)
+        self.finger_out, began, touched = True, time.time(), False
+        self.finger(1)
+        longest = reach / FINGER_SPEED * (FINGER_SLACK if self.contact_sensor else 1)
+        while time.time() - began < longest and not touched:
+            self.wait(0.002)
+            touched = self.contact_sensor and self.contact
+        self.finger(0)
+        out = time.time() - began
+        self.wait(HOLD)
+        self.finger_in(1.5*out + 0.2)
+        if self.contact_sensor and not touched:
+            raise TypingError(f'no contact with {label} after pushing for {out:.1f} s')
+        if touched and not self.released():
+            raise TypingError(f'the sensor still feels {label} with the finger in')
+        self.get_logger().info(f'{label}: pressed after {out:.2f} s, camera said {1000*gap:.1f} mm')
 
     def look(self):
         """Find the keyboard, start following it and return its pose in the arm base frame."""
@@ -384,7 +441,7 @@ class KeyTyper(Node):
         while time.time() < end:
             m = self.image
             if m.header.stamp == seen:
-                time.sleep(0.02)
+                self.wait(0.02)
                 continue
             seen = m.header.stamp
             gray = self.bridge.imgmsg_to_cv2(m, 'mono8')
@@ -434,24 +491,18 @@ class KeyTyper(Node):
             if not 0.005 < gap < 0.045:
                 raise TypingError(f'panel is {1000*gap:.0f} mm from the finger')
         self.phase = f'pressing  {label}'
-        if self.contact_sensor:
-            touched = self.push_until_contact(gap, tip, label)
-            self.get_logger().info(f'{label}: contact at {1000*touched:.1f} mm, camera said {1000*gap:.1f} mm')
-            gap = touched
-        else:
-            self.finger_to(gap + DEPTH, tip, tol=0.0003)
-            time.sleep(HOLD)
+        self.push(gap, label)
         # Remember where the key really was, so the next key starts close.
         if self.visual_servo:
             board[:3, 3] += tip[:3, 3] + gap*tip[:3, 2] - key
-        self.finger_to(0.0, tip)
 
     def type_word(self, word):
         word = ['space' if c == ' ' else c for c in word.strip()]
         missing = sorted({c for c in word if c not in self.keys})
         if missing or not word:          # say so before the arm moves
             raise TypingError(f"this keyboard has no key for {' '.join(missing)}" if missing else 'empty word')
-        self.finger(0.0)
+        if self.finger_out is not False:      # never move the arm with the finger out
+            self.finger_in(1.5*FINGER_MAX / FINGER_SPEED)
         board = self.find_keyboard()
         for i, c in enumerate(word):
             self.typed = ''.join(k if len(k) == 1 else ' ' for k in word[:i])
@@ -503,8 +554,12 @@ class KeyTyper(Node):
                 continue
             self.typed, self.count = '', self.count + 1
             self.asked = word
+            self.at, self.finger_out = (self.at, self.finger_out) if self.count > 1 and self.moved_last else (None, None)
+            self.moved_last = False
             try:
+                self.check()
                 self.type_word(word)
+                self.moved_last = True
                 self.typed = word
                 self.status('done' if self.contact_sensor else 'done, not confirmed')
             except (TypingError, tf2_ros.TransformException) as e:

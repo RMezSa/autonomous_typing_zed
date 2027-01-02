@@ -4,6 +4,7 @@
 # a sensor_msgs/JointState. joint5 (gripper servo) has no feedback and is omitted; arm_node
 # tolerates partial joint sets.
 import math
+import time
 
 import rclpy
 from rclpy.node import Node
@@ -15,6 +16,7 @@ PUBLISH_RATE_HZ = 30.0
 JOINT_STATE_TOPIC = '/joint_states'
 FEEDBACK_TOPIC_FMT = '/arm_feedback/joint{idx}_deg'
 FED_JOINTS = (1, 2, 3, 4)
+FRESH_SEC = 1.5     # older angles are not repeated: a silent motor must look silent, not still
 
 
 class JointStateBridge(Node):
@@ -22,6 +24,7 @@ class JointStateBridge(Node):
         super().__init__('joint_state_bridge')
 
         self.latest_deg = {i: None for i in FED_JOINTS}
+        self.heard = {i: 0.0 for i in FED_JOINTS}
 
         for i in FED_JOINTS:
             topic = FEEDBACK_TOPIC_FMT.format(idx=i)
@@ -43,6 +46,7 @@ class JointStateBridge(Node):
     def _on_joint(self, idx, msg):
         try:
             self.latest_deg[idx] = float(msg.data)
+            self.heard[idx] = time.monotonic()
         except (TypeError, ValueError):
             pass
 
@@ -51,7 +55,7 @@ class JointStateBridge(Node):
         msg.header.stamp = self.get_clock().now().to_msg()
         for i in FED_JOINTS:
             v = self.latest_deg[i]
-            if v is None:
+            if v is None or time.monotonic() - self.heard[i] > FRESH_SEC:
                 continue
             msg.name.append(f'joint{i}')
             msg.position.append(math.radians(v))
