@@ -81,6 +81,11 @@ class KeyTyper(Node):
         self.contact = False
         self.declare_parameter('save_look', '')          # write the image used to find the keyboard here
         self.save_look = self.get_parameter('save_look').value
+        # For vision_view, the program that draws what this one sees. Nothing here depends on it.
+        self.phase, self.target, self.found = 'waiting for a word', None, None
+        self.asked, self.typed, self.count = '', '', 0
+        self.vision_pub = self.create_publisher(String, '/keyboard/vision_state', 2)
+        self.create_timer(0.1, self.tell)
         self.declare_parameter('kp', KP)
         self.declare_parameter('ki', KI_PER_SEC)
         self.declare_parameter('compensate_delay', True)
@@ -280,6 +285,7 @@ class KeyTyper(Node):
             land = (board[:3, :3].T @ (tip + gap*axis - board[:3, 3]))[:2]
             error = key - land
             trace.append(round(1000*float(np.linalg.norm(error)), 1))
+            self.target = {'key': label, 'land': land.tolist(), 'error': trace[-1]}
             inside = inside + 1 if np.linalg.norm(error) < ALIGN_TOL else 0
             if inside >= ALIGN_CYCLES:
                 self.get_logger().info(f'{label}: error per frame {trace} mm, lost {lost}, gap {1000*gap:.1f} mm, took {time.time()-began:.1f} s')
@@ -347,11 +353,13 @@ class KeyTyper(Node):
             if pose is not None:
                 self.last_seen = pose, camera
                 self.track = m, pose, camera
+                self.found = m, quads, facing, pose, float(s), int(points)
                 self.get_logger().info(f'keyboard found with {len(quads)} markers, photo match {s:.2f}, {points} points')
                 return camera @ pose
         raise TypingError(f'keyboard not found: saw {most} markers, photo match {score:.2f}')
 
     def press(self, board, label):
+        self.phase, self.target = f'going to  {label}', {'key': label}
         x, y = self.keys[label][:2]
         key = (board @ [x, y, 0, 1])[:3]
         r = math.hypot(key[0], key[1])
@@ -369,10 +377,12 @@ class KeyTyper(Node):
             raise TypingError(f'could not reach {label}: {1000*np.linalg.norm(miss):.1f} mm off')
         gap = STANDOFF
         if self.visual_servo:
+            self.phase = f'lining up with  {label}'
             gap = self.align(goal, label)
             tip = self.settle(TIP)
             if not 0.005 < gap < 0.045:
                 raise TypingError(f'panel is {1000*gap:.0f} mm from the finger')
+        self.phase = f'pressing  {label}'
         if self.contact_sensor:
             touched = self.push_until_contact(gap, tip, label)
             self.get_logger().info(f'{label}: contact at {1000*touched:.1f} mm, camera said {1000*gap:.1f} mm')
@@ -392,7 +402,7 @@ class KeyTyper(Node):
             raise TypingError(f"this keyboard has no key for {' '.join(missing)}" if missing else 'empty word')
         self.finger(0.0)
         for i, (goal, pitch) in enumerate(LOOKS):
-            self.track = None
+            self.track, self.target, self.phase = None, None, 'looking for the keyboard'
             self.move(goal, pitch)
             self.settle(CAMERA)
             try:
@@ -402,8 +412,23 @@ class KeyTyper(Node):
                 self.get_logger().info(f'place {i + 1}: {e}')
                 if i == len(LOOKS) - 1:
                     raise
-        for c in word:
+        for i, c in enumerate(word):
+            self.typed = ''.join(k if len(k) == 1 else ' ' for k in word[:i])
             self.press(board, c)
+
+    def tell(self):
+        """What a viewer needs to draw: numbers only, so it costs the control loop almost nothing."""
+        if self.K is None or not self.vision_pub.get_subscription_count():
+            return
+        track, found, target = self.track, self.found, self.target
+        stamp = lambda m: m.header.stamp.sec + m.header.stamp.nanosec*1e-9
+        self.vision_pub.publish(String(data=json.dumps({
+            'phase': self.phase, 'word': self.asked, 'typed': self.typed, 'count': self.count, 'K': self.K.tolist(),
+            'target': target, 'track': track and {
+                'stamp': stamp(track[0]), 'pose': None if track[1] is None else track[1].tolist()},
+            'found': found and {'stamp': stamp(found[0]), 'quads': [q.tolist() for q in found[1]],
+                                'facing': found[2].tolist(), 'pose': found[3].tolist(),
+                                'score': found[4], 'points': found[5]}})))
 
     def work(self):
         while rclpy.ok() and not (self.image and self.K is not None and self.buf.can_transform(BASE, TIP, Time())):
@@ -414,11 +439,15 @@ class KeyTyper(Node):
                 self.status('ready')
                 time.sleep(0.1)
                 continue
+            self.typed, self.count = '', self.count + 1
+            self.asked = word
             try:
                 self.type_word(word)
+                self.typed = word
                 self.status('done' if self.contact_sensor else 'done, not confirmed')
             except (TypingError, tf2_ros.TransformException) as e:
                 self.status(f'fail: {e}')
+            self.phase, self.target = 'waiting for a word', None
             time.sleep(0.3)
 
 
