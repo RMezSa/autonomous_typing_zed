@@ -1,10 +1,12 @@
 """Types a launch key on an ArUco-framed keyboard, closing the loop on the camera.
 
-1. Look: find the four markers and solve the keyboard's 3D pose.
+1. Look: the markers show roughly where the keyboard is, and matching a photo of the keyboard shows
+   exactly where. From then on follow the keys themselves, which the arm never hides completely.
 2. Hover: send the arm near the key using that pose.
 3. Align: on every frame, measure where the finger will land and where the key is, both in the
    same image, and let the PI loop close the gap. Camera mounting errors shift both, so they cancel.
-4. Press: the linear actuator extends along the tool axis while the arm holds still.
+4. Press: the arm holds still and the linear actuator extends until the fingertip feels the key.
+   No contact means the key was not typed, and the word fails.
 """
 import json
 import math
@@ -18,21 +20,32 @@ import rclpy
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
+from rclpy.duration import Duration
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image
-from std_msgs.msg import Float64MultiArray, String
+from std_msgs.msg import Bool, Float64MultiArray, String
 import tf2_ros
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
-from zed_aruco.pi_align import KP, PIAlign
+from zed_aruco.find_keyboard import KeyboardTracker, find, pose_from_homography
+from zed_aruco.pi_align import KI_PER_SEC, KP, PIAlign
 
 BASE, CAMERA, TIP = 'base', 'camera_optical_frame', 'finger_tip'
-LOOK = (0.42, 0.0, 0.32)     # arm goal for the look pose: all four markers visible, gripper clear
-LOOK_PITCH = -15.0
+# Places to look from, in order, until the keyboard is found: arm goal and pitch in degrees.
+# A tall keyboard hides different markers from each one.
+LOOKS = (((0.42, 0.0, 0.20), 30.0),      # low, looking slightly up
+         ((0.36, 0.0, 0.32), 0.0),       # farther back, looking down
+         ((0.42, 0.0, 0.28), 20.0))      # level with the keyboard
+LOOK_TIME = 2.5              # seconds to try at each place
+FACING_ARM = np.array([[0., 0, 1], [-1, 0, 0], [0, -1, 0]])   # upright keyboard in front of the arm, in the base frame
 TIP_AHEAD = 0.208            # tip is roughly this far past the IK goal point
 STANDOFF = 0.020             # finger travel from hover to the key surface
 DEPTH = 0.004                # extra travel past the key surface; a switch trips at about 2 mm
 HOLD = 0.1                   # seconds held down
+SLOW_FROM = 0.008            # slow down this far before the expected surface
+SEARCH = 0.015               # keep looking for contact this far past it
+SEARCH_SPEED = 0.03          # m/s
+FINGER_MAX = 0.055
 HOVER_TOL = 0.0015
 MAX_CORRECTIONS = 8
 ALIGN_TOL = 0.0015           # finger-to-key distance, measured in the image
@@ -63,13 +76,26 @@ class KeyTyper(Node):
         self.declare_parameter('keymap', '')
         self.declare_parameter('visual_servo', True)
         self.visual_servo = self.get_parameter('visual_servo').value
+        self.declare_parameter('contact_sensor', True)   # False: push a fixed distance, unconfirmed
+        self.contact_sensor = self.get_parameter('contact_sensor').value
+        self.contact = False
+        self.declare_parameter('save_look', '')          # write the image used to find the keyboard here
+        self.save_look = self.get_parameter('save_look').value
+        # For vision_view, the program that draws what this one sees. Nothing here depends on it.
+        self.phase, self.target, self.found = 'waiting for a word', None, None
+        self.asked, self.typed, self.count = '', '', 0
+        self.vision_pub = self.create_publisher(String, '/keyboard/vision_state', 2)
+        self.create_timer(0.1, self.tell)
         self.declare_parameter('kp', KP)
-        self.kp = self.get_parameter('kp').value
+        self.declare_parameter('ki', KI_PER_SEC)
+        self.declare_parameter('compensate_delay', True)
+        self.kp, self.ki = self.get_parameter('kp').value, self.get_parameter('ki').value
+        self.compensate_delay = self.get_parameter('compensate_delay').value
         with open(self.get_parameter('keymap').value) as f:
             k = json.load(f)
-        self.keys, h = k['keys'], k['marker_size'] / 2
-        self.corners_3d = np.array([[x+a*h, y+b*h, 0] for x, y in k['marker_centers']
-                                    for a, b in ((-1, -1), (1, -1), (1, 1), (-1, 1))])
+        self.keys, self.case, self.marker_size = k['keys'], k['case'], k['marker_size']
+        self.face = cv2.imread(k['face'], cv2.IMREAD_GRAYSCALE)   # straight photo of the keyboard, 1 px per mm
+        self.tracker, self.track = None, None    # track: (image, keyboard pose in the camera frame, camera pose)
         self.dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
         self.detector = cv2.aruco.DetectorParameters_create()
         self.detector.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
@@ -83,12 +109,16 @@ class KeyTyper(Node):
         self.create_subscription(Image, '/zed/image', self.on_image, qos_profile_sensor_data)
         self.create_subscription(CameraInfo, '/zed/camera_info', self.on_info, qos_profile_sensor_data)
         self.create_subscription(String, '/keyboard/launch_key', self.on_word, 10)
+        self.create_subscription(Bool, '/keyboard/contact_pressed', self.on_contact, 10)
 
     def on_image(self, m):
         self.image = m
 
     def on_info(self, m):
         self.K = np.array(m.k).reshape(3, 3)
+
+    def on_contact(self, m):
+        self.contact = m.data
 
     def on_word(self, m):
         self.word = m.data.lower()
@@ -115,9 +145,10 @@ class KeyTyper(Node):
                 return now
         raise TypingError('arm did not settle')
 
-    def finger(self, extension):
+    def finger(self, extension, seconds=0.25):
         p = JointTrajectoryPoint(positions=[float(extension)])
-        p.time_from_start.nanosec = 250_000_000
+        p.time_from_start.sec = int(seconds)
+        p.time_from_start.nanosec = int((seconds % 1) * 1e9)
         self.finger_pub.publish(JointTrajectory(joint_names=['finger_joint'], points=[p]))
 
     def finger_to(self, extension, home, tol=0.001, timeout=3.0):
@@ -131,21 +162,37 @@ class KeyTyper(Node):
             time.sleep(0.01)
         raise TypingError(f'finger at {1000*out:.0f} mm, wanted {1000*extension:.0f} mm')
 
-    def board_in_camera(self, gray):
-        """Return (keyboard pose in the camera frame or None, number of markers seen)."""
+    def find_markers(self, gray):
         corners, ids, _ = cv2.aruco.detectMarkers(gray, self.dictionary, parameters=self.detector)
-        found = {} if ids is None else {int(i): c.reshape(4, 2) for i, c in zip(ids.ravel(), corners)}
-        use = [i for i in range(4) if i in found]
-        if len(use) < 3:
-            return None, len(use)
-        px = np.concatenate([found[i] for i in use]).astype(np.float64)
-        pts = np.concatenate([self.corners_3d[4*i:4*i+4] for i in use])
-        ok, r, t = cv2.solvePnP(pts, px, self.K, None)
-        if not ok:
-            return None, len(use)
-        cam = np.eye(4)
-        cam[:3, :3], cam[:3, 3] = cv2.Rodrigues(r)[0], t.ravel()
-        return cam, len(use)
+        # Other 4x4 markers on the field are farther away, so the keyboard's are the biggest.
+        found = sorted((c.reshape(4, 2) for c in corners), key=cv2.contourArea, reverse=True)
+        return found[:4]
+
+    def follow(self):
+        """Keep the keyboard pose up to date on every frame, also while the arm moves."""
+        done = None
+        while rclpy.ok():
+            m, track = self.image, self.track
+            if track is None or m is done:
+                time.sleep(0.003)
+                continue
+            done = m
+            try:
+                camera = self.camera_at(m.header.stamp)
+            except tf2_ros.TransformException:
+                continue
+            last_seen = self.last_seen
+            guess = np.linalg.inv(camera) @ last_seen[1] @ last_seen[0]
+            just_seen = np.linalg.norm(camera[:3, 3] - last_seen[1][:3, 3]) < 0.03
+            pose, _ = self.tracker.track(self.bridge.imgmsg_to_cv2(m, 'mono8'), guess, just_seen)
+            if self.track is not track:        # look() started over meanwhile
+                continue
+            if pose is not None:
+                self.last_seen = pose, camera
+            self.track = m, pose, camera
+
+    def camera_at(self, stamp):
+        return to_matrix(self.buf.lookup_transform(BASE, CAMERA, Time.from_msg(stamp), Duration(seconds=0.3)))
 
     def project(self, p):
         q = self.K @ p
@@ -200,61 +247,119 @@ class KeyTyper(Node):
                     return None
                 time.sleep(0.005)
 
+    def unseen_motion(self, goal, ref_goal, ref_tip, stamp):
+        """Motion already commanded that had not happened yet when the image was taken.
+
+        ref_goal and ref_tip are a goal and the tip position once the arm had stopped there. Moving
+        the goal sideways turns the whole arm, so the tip, being farther out, moves more.
+        """
+        side = np.array([-ref_goal[1], ref_goal[0], 0]) / math.hypot(ref_goal[0], ref_goal[1])
+        lever = math.hypot(ref_tip[0], ref_tip[1]) / math.hypot(ref_goal[0], ref_goal[1])
+        moved = goal - ref_goal
+        return ref_tip + moved + (lever - 1)*(moved @ side)*side - self.tf(TIP, Time.from_msg(stamp))[:3, 3]
+
     def align(self, goal, label):
-        """PI loop on the camera. Return the distance from the tip to the panel once aligned."""
-        pi, inside, seen = PIAlign(self.kp), 0, self.image.header.stamp
+        """PI loop on the camera. Return the distance from the tip to the panel once aligned.
+
+        The camera shows every move late. Without compensation the loop corrects the same error
+        again and hunts, so the motion that is still on its way is subtracted from the error.
+        """
+        ref_goal, ref_tip, commanded = goal, self.tf(TIP)[:3, 3], time.time()
+        began = time.time()
+        pi, inside, seen = PIAlign(self.kp, self.ki), 0, self.image.header.stamp
         key, trace, lost, end = np.array(self.keys[label][:2]), [], 0, time.time() + ALIGN_TIMEOUT
         while time.time() < end:
-            m = self.image
+            m, board, _ = self.track
             if m.header.stamp == seen:
-                time.sleep(0.005)
+                time.sleep(0.003)
                 continue
             seen = m.header.stamp
             bgr = self.bridge.imgmsg_to_cv2(m, 'bgr8')
-            board, _ = self.board_in_camera(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY))
             model = self.tip_model(seen)
             tip = None if board is None or model is None else self.tip_in_camera(bgr, model)
             if tip is None:          # never move or press on a frame that does not show both
-                inside, lost = 0, lost + 1
+                inside, lost, blind = 0, lost + 1, 'keyboard' if board is None else 'fingertip'
                 continue
             axis, normal = model[:3, 2], board[:3, 2]
             gap = normal @ (board[:3, 3] - tip) / (normal @ axis)
             land = (board[:3, :3].T @ (tip + gap*axis - board[:3, 3]))[:2]
             error = key - land
             trace.append(round(1000*float(np.linalg.norm(error)), 1))
+            self.target = {'key': label, 'land': land.tolist(), 'error': trace[-1]}
             inside = inside + 1 if np.linalg.norm(error) < ALIGN_TOL else 0
             if inside >= ALIGN_CYCLES:
-                self.get_logger().info(f'{label}: error per frame {trace} mm, lost {lost}, gap {1000*gap:.1f} mm')
+                self.get_logger().info(f'{label}: error per frame {trace} mm, lost {lost}, gap {1000*gap:.1f} mm, took {time.time()-began:.1f} s')
                 return gap
+            to_base = self.tf(CAMERA)[:3, :3] @ board[:3, :2]
+            if self.compensate_delay:
+                if time.time() - commanded > 0.6:      # stopped: start again from where the arm really is
+                    ref_goal, ref_tip = goal, self.tf(TIP, Time.from_msg(seen))[:3, 3]
+                error = error - to_base.T @ self.unseen_motion(goal, ref_goal, ref_tip, seen)
             dx, dy = pi.step(error, seen.sec + seen.nanosec*1e-9)
-            to_base = self.tf(CAMERA)[:3, :3]
             if dx or dy:
-                goal = goal + to_base @ (board[:3, :2] @ [dx, dy])
+                goal, commanded = goal + to_base @ [dx, dy], time.time()
                 self.move(goal)
-        raise TypingError(f'could not align with {label}: error per frame {trace[-8:]} mm, {lost} frames lost')
+        why = f', {lost} frames lost, last without the {blind}' if lost else ''
+        raise TypingError(f'could not align with {label}: error per frame {trace[-8:]} mm{why}')
 
-    def look(self, frames=3):
-        """Return the keyboard pose in the arm base frame, averaged over fresh images."""
-        poses, seen, end = [], self.image.header.stamp, time.time() + 6.0
-        best = 0
-        while len(poses) < frames and time.time() < end:
+    def extension(self, home):
+        return float(home[:3, 2] @ (self.tf(TIP)[:3, 3] - home[:3, 3]))
+
+    def push_until_contact(self, gap, home, label):
+        """Extend until the fingertip feels the key. Return the extension at contact."""
+        if self.contact:
+            raise TypingError(f'contact before pressing {label}: too close, or the sensor is stuck')
+        slow, far = max(0.0, gap - SLOW_FROM), min(gap + SEARCH, FINGER_MAX)
+        for target, seconds in ((slow, 0.2), (far, (far - slow) / SEARCH_SPEED)):
+            self.finger(target, seconds)
+            end = time.time() + 2*seconds + 0.5
+            while time.time() < end:
+                if self.contact:
+                    touched = self.extension(home)
+                    self.finger(touched, 0.05)
+                    time.sleep(HOLD)
+                    return touched
+                if abs(self.extension(home) - target) < 0.0005:
+                    break
+                time.sleep(0.002)
+        self.finger_to(0.0, home)
+        raise TypingError(f'no contact with {label}, pushed {1000*(far - gap):.0f} mm past where it should be')
+
+    def look(self):
+        """Find the keyboard, start following it and return its pose in the arm base frame."""
+        self.track, seen, end = None, self.image.header.stamp, time.time() + LOOK_TIME
+        self.tracker = self.tracker or KeyboardTracker(self.face, self.K)
+        most, score = 0, 0.0
+        while time.time() < end:
             m = self.image
             if m.header.stamp == seen:
                 time.sleep(0.02)
                 continue
             seen = m.header.stamp
-            cam, n = self.board_in_camera(self.bridge.imgmsg_to_cv2(m, 'mono8'))
-            best = max(best, n)
-            if cam is not None:
-                poses.append(self.tf(CAMERA) @ cam)
-        if not poses:
-            raise TypingError(f'keyboard not found, best frame had {best}/4 markers')
-        pose = np.mean(poses, axis=0)
-        u, _, v = np.linalg.svd(pose[:3, :3])
-        pose[:3, :3] = u @ v
-        return pose
+            gray = self.bridge.imgmsg_to_cv2(m, 'mono8')
+            if self.save_look:
+                cv2.imwrite(self.save_look, gray)
+            quads = self.find_markers(gray)
+            most = max(most, len(quads))
+            if len(quads) < 2:
+                continue
+            camera = self.camera_at(seen)
+            facing = camera[:3, :3].T @ FACING_ARM
+            H, s = find(gray, quads, self.face, self.case, self.K, facing, self.marker_size)
+            score = max(score, s)
+            if H is None:
+                continue
+            pose, points = self.tracker.track(gray, pose_from_homography(H, self.K))
+            if pose is not None:
+                self.last_seen = pose, camera
+                self.track = m, pose, camera
+                self.found = m, quads, facing, pose, float(s), int(points)
+                self.get_logger().info(f'keyboard found with {len(quads)} markers, photo match {s:.2f}, {points} points')
+                return camera @ pose
+        raise TypingError(f'keyboard not found: saw {most} markers, photo match {score:.2f}')
 
     def press(self, board, label):
+        self.phase, self.target = f'going to  {label}', {'key': label}
         x, y = self.keys[label][:2]
         key = (board @ [x, y, 0, 1])[:3]
         r = math.hypot(key[0], key[1])
@@ -272,23 +377,58 @@ class KeyTyper(Node):
             raise TypingError(f'could not reach {label}: {1000*np.linalg.norm(miss):.1f} mm off')
         gap = STANDOFF
         if self.visual_servo:
+            self.phase = f'lining up with  {label}'
             gap = self.align(goal, label)
             tip = self.settle(TIP)
             if not 0.005 < gap < 0.045:
                 raise TypingError(f'panel is {1000*gap:.0f} mm from the finger')
-            # Remember where the key really was, so the next key starts close.
+        self.phase = f'pressing  {label}'
+        if self.contact_sensor:
+            touched = self.push_until_contact(gap, tip, label)
+            self.get_logger().info(f'{label}: contact at {1000*touched:.1f} mm, camera said {1000*gap:.1f} mm')
+            gap = touched
+        else:
+            self.finger_to(gap + DEPTH, tip, tol=0.0003)
+            time.sleep(HOLD)
+        # Remember where the key really was, so the next key starts close.
+        if self.visual_servo:
             board[:3, 3] += tip[:3, 3] + gap*tip[:3, 2] - key
-        self.finger_to(gap + DEPTH, tip, tol=0.0003)
-        time.sleep(HOLD)
         self.finger_to(0.0, tip)
 
     def type_word(self, word):
+        word = ['space' if c == ' ' else c for c in word.strip()]
+        missing = sorted({c for c in word if c not in self.keys})
+        if missing or not word:          # say so before the arm moves
+            raise TypingError(f"this keyboard has no key for {' '.join(missing)}" if missing else 'empty word')
         self.finger(0.0)
-        self.move(LOOK, LOOK_PITCH)
-        self.settle(CAMERA)
-        board = self.look()
-        for c in word:
+        for i, (goal, pitch) in enumerate(LOOKS):
+            self.track, self.target, self.phase = None, None, 'looking for the keyboard'
+            self.move(goal, pitch)
+            self.settle(CAMERA)
+            try:
+                board = self.look()
+                break
+            except TypingError as e:
+                self.get_logger().info(f'place {i + 1}: {e}')
+                if i == len(LOOKS) - 1:
+                    raise
+        for i, c in enumerate(word):
+            self.typed = ''.join(k if len(k) == 1 else ' ' for k in word[:i])
             self.press(board, c)
+
+    def tell(self):
+        """What a viewer needs to draw: numbers only, so it costs the control loop almost nothing."""
+        if self.K is None or not self.vision_pub.get_subscription_count():
+            return
+        track, found, target = self.track, self.found, self.target
+        stamp = lambda m: m.header.stamp.sec + m.header.stamp.nanosec*1e-9
+        self.vision_pub.publish(String(data=json.dumps({
+            'phase': self.phase, 'word': self.asked, 'typed': self.typed, 'count': self.count, 'K': self.K.tolist(),
+            'target': target, 'track': track and {
+                'stamp': stamp(track[0]), 'pose': None if track[1] is None else track[1].tolist()},
+            'found': found and {'stamp': stamp(found[0]), 'quads': [q.tolist() for q in found[1]],
+                                'facing': found[2].tolist(), 'pose': found[3].tolist(),
+                                'score': found[4], 'points': found[5]}})))
 
     def work(self):
         while rclpy.ok() and not (self.image and self.K is not None and self.buf.can_transform(BASE, TIP, Time())):
@@ -299,11 +439,15 @@ class KeyTyper(Node):
                 self.status('ready')
                 time.sleep(0.1)
                 continue
+            self.typed, self.count = '', self.count + 1
+            self.asked = word
             try:
                 self.type_word(word)
-                self.status('done')
+                self.typed = word
+                self.status('done' if self.contact_sensor else 'done, not confirmed')
             except (TypingError, tf2_ros.TransformException) as e:
                 self.status(f'fail: {e}')
+            self.phase, self.target = 'waiting for a word', None
             time.sleep(0.3)
 
 
@@ -311,6 +455,7 @@ def main():
     rclpy.init()
     node = KeyTyper()
     threading.Thread(target=node.work, daemon=True).start()
+    threading.Thread(target=node.follow, daemon=True).start()
     ex = MultiThreadedExecutor(3)
     ex.add_node(node)
     ex.spin()
