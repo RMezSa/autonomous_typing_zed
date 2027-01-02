@@ -386,6 +386,10 @@ class KeyTyper(Node):
         self.finger_to(0.0, tip)
 
     def type_word(self, word):
+        word = ['space' if c == ' ' else c for c in word.strip()]
+        missing = sorted({c for c in word if c not in self.keys})
+        if missing or not word:          # say so before the arm moves
+            raise TypingError(f"this keyboard has no key for {' '.join(missing)}" if missing else 'empty word')
         self.finger(0.0)
         for i, (goal, pitch) in enumerate(LOOKS):
             self.track = None
