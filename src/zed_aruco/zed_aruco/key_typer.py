@@ -40,6 +40,9 @@ BASE, CAMERA, TIP = 'base', 'camera_optical_frame', 'finger_tip'
 LOOKS = (((0.42, 0.0, 0.20), 30.0),      # low, looking slightly up
          ((0.36, 0.0, 0.32), 0.0),       # farther back, looking down
          ((0.42, 0.0, 0.28), 20.0))      # level with the keyboard
+FOLDED = (0.15, 0.0, 0.35)   # close to the body (HOME in arm_node). The first move passes through here, because
+                             # the arm can start anywhere and going straight would stretch it into the keyboard
+BACK_OFF = 0.10              # m. Stop this far in front of the first key, look again, and then go straight in
 LOOK_TIME = 5.0              # seconds to try at each place
 FACING_ARM = np.array([[0., 0, 1], [-1, 0, 0], [0, -1, 0]])   # upright keyboard in front of the arm, in the base frame
 TIP_AHEAD = 0.208            # tip is roughly this far past the IK goal point
@@ -47,6 +50,9 @@ GLIDE_SPEED = 0.25          # m/s, average, for the moves between keys
 GLIDE_MIN = 0.4             # seconds. Longer than one swing of the arm, so that starting and stopping do not shake it
 TOO_CLOSE = 0.004            # m. Closer than this to the keys with the finger in: back off and look again
 STANDOFF = 0.020             # finger travel from hover to the key surface
+SIDE_ERROR = 0.035           # m. How far to one side the arm can be when it gets to a key. With the finger at a slant
+                             # that also brings it closer to the keys, so it waits farther out
+MAX_SLANT_DEG = 17.0         # more than this from straight at the keys, and the open gripper touches them first
 DEPTH = 0.004                # extra travel past the key surface without a contact sensor
 FINGER_SPEED = 0.020         # m/s, a guess. Measure it on the real actuator
 FINGER_SLACK = 1.5           # keep pushing this much longer than that speed says, in case it is slower
@@ -115,6 +121,8 @@ class KeyTyper(Node):
         self.declare_parameter('contact_sensor', True)   # False: push a fixed distance, unconfirmed
         self.contact_sensor = self.get_parameter('contact_sensor').value
         self.contact = False
+        self.declare_parameter('max_slant_deg', MAX_SLANT_DEG)     # the limit without the gripper in the way is higher
+        self.max_slant_deg = self.get_parameter('max_slant_deg').value
         self.declare_parameter('save_look', '')          # write the image used to find the keyboard here
         self.save_look = self.get_parameter('save_look').value
         # For vision_view, the program that draws what this one sees. Nothing here depends on it.
@@ -453,7 +461,7 @@ class KeyTyper(Node):
                 cv2.imwrite(self.save_look, gray)
             quads = self.find_markers(gray)
             most = max(most, len(quads))
-            if len(quads) < 2:
+            if not quads:
                 continue
             camera = self.camera_at(seen)
             facing = camera[:3, :3].T @ FACING_ARM
@@ -470,29 +478,67 @@ class KeyTyper(Node):
                 return camera @ pose
         raise TypingError(f'keyboard not found: saw {most} markers, photo match {score:.2f}')
 
-    def press(self, board, label):
-        self.phase, self.target = f'going to  {label}', {'key': label}
+    def aim(self, board, label, away):
+        """Where the key is, and the arm goal that leaves the fingertip about this far in front of it."""
         x, y = self.keys[label][:2]
         key = (board @ [x, y, 0, 1])[:3]
         r = math.hypot(key[0], key[1])
-        scale = (r - TIP_AHEAD - STANDOFF) / r
-        goal = np.array([key[0]*scale, key[1]*scale, key[2]])
+        scale = (r - TIP_AHEAD - away) / r
+        return key, np.array([key[0]*scale, key[1]*scale, key[2]])
+
+    def check_place(self, board, word):
+        """Refuse, before touching anything, if the arm stands too far to one side of the keyboard.
+
+        Where the rover points does not matter, because the base of the arm turns. Only where it stands.
+        """
+        side = float(-board[:3, 3] @ board[:3, 0])        # the arm's base, to the right of the middle of the keyboard
+        away = float(board[:3, 3] @ board[:3, 2])
+        slant = max(abs(math.degrees(math.atan2(self.keys[c][0] - side, away))) for c in word)
+        self.get_logger().info(f'the arm stands {100*away:.0f} cm away and {100*abs(side):.0f} cm to the '
+                               f"{'right' if side > 0 else 'left'}, finger up to {slant:.0f} degrees from straight")
+        if slant > self.max_slant_deg:
+            raise TypingError(f"move the rover {100*abs(side):.0f} cm to the {'left' if side > 0 else 'right'}: "
+                              f'the finger would come in {slant:.0f} degrees from straight')
+
+    def approach(self, board, label):
+        """Stop in front of the key and return where the keyboard is seen from there.
+
+        From the looking place the finger would come in sideways and brush the keys. And loose joints
+        move the arm by centimetres between both places, so the first answer is not good enough.
+        """
+        self.phase, self.target = f'going to  {label}', {'key': label}
+        self.glide(self.aim(board, label, BACK_OFF)[1])
+        self.settle(TIP)
+        still, end = Time.from_msg(self.image.header.stamp), time.time() + LOST_FOR
+        while time.time() < end:
+            m, pose, camera = self.track
+            if pose is not None and Time.from_msg(m.header.stamp) > still:
+                return camera @ pose
+            self.wait(0.02)
+        raise TypingError('lost the keyboard on the way to it')
+
+    def press(self, board, label):
+        self.phase, self.target = f'going to  {label}', {'key': label}
+        key, goal = self.aim(board, label, STANDOFF)
+        straight = min(1.0, float(key[:2] @ board[:2, 2]) / math.hypot(key[0], key[1]))      # cosine of the slant
+        standoff = STANDOFF + SIDE_ERROR * math.sqrt(1 - straight**2) / straight
+        key, goal = self.aim(board, label, standoff)
         for _ in range(MAX_CORRECTIONS):
             self.glide(goal)
             tip = self.settle(TIP)
             # The finger moves along the tool axis, so hover on that line through the key.
-            miss = key - STANDOFF * tip[:3, 2] - tip[:3, 3]
+            miss = key - standoff * tip[:3, 2] - tip[:3, 3]
             if np.linalg.norm(miss) < (0.005 if self.visual_servo else HOVER_TOL):
                 break
             goal = goal + miss
         else:
             raise TypingError(f'could not reach {label}: {1000*np.linalg.norm(miss):.1f} mm off')
-        gap = STANDOFF
+        gap = standoff
         if self.visual_servo:
             self.phase = f'lining up with  {label}'
             gap = self.align(goal, label)
             tip = self.settle(TIP)
-            if not 0.005 < gap < 0.045:
+            if not 0.005 < gap < 0.050:
                 raise TypingError(f'panel is {1000*gap:.0f} mm from the finger')
         self.phase = f'pressing  {label}'
         self.push(gap, label)
@@ -507,7 +553,8 @@ class KeyTyper(Node):
             raise TypingError(f"this keyboard has no key for {' '.join(missing)}" if missing else 'empty word')
         if self.finger_out is not False:      # never move the arm with the finger out
             self.finger_in(1.5*FINGER_MAX / FINGER_SPEED)
-        board = self.find_keyboard()
+        board = self.find_keyboard(word[0])
+        self.check_place(board, word)
         for i, c in enumerate(word):
             self.typed = ''.join(k if len(k) == 1 else ' ' for k in word[:i])
             for tries_left in range(RETRIES, -1, -1):
@@ -518,16 +565,26 @@ class KeyTyper(Node):
                     if not tries_left:
                         raise
                     self.get_logger().info(f'{e}. Looking again')
-                    board = self.find_keyboard()
+                    board = self.find_keyboard(c)
 
-    def find_keyboard(self):
-        """Look from each place until the keyboard is found. Return its pose in the arm base frame."""
+    def find_keyboard(self, label):
+        """Look from each place until the keyboard is found, and stop in front of this key.
+
+        Return the pose of the keyboard in the arm base frame.
+        """
         for i, (goal, pitch) in enumerate(LOOKS):
             self.track, self.target, self.phase = None, None, 'looking for the keyboard'
-            self.glide(goal, pitch)
+            if self.at is None:
+                self.move(FOLDED)
+                self.settle(CAMERA)
+                self.move(goal, pitch)
+            else:
+                self.glide(goal, pitch)
             self.settle(CAMERA)
             try:
-                return self.look()
+                return self.approach(self.look(), label)
+            except Stopped:
+                raise
             except TypingError as e:
                 self.get_logger().info(f'place {i + 1}: {e}')
                 if i == len(LOOKS) - 1:

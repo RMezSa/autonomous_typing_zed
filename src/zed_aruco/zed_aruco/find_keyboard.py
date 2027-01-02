@@ -26,12 +26,13 @@ def _flat(im):
 
 
 def rough_homographies(quads, size, K, facing, marker):
-    """Keyboard plane (mm) to image, best guess first, from 2 to 4 markers near the corners of the case.
+    """Keyboard plane (mm) to image, best guess first, from 1 to 4 markers near the corners of the case.
 
     Least squares on three facts: every marker is a square of known size lying on one plane (sharp,
     a fraction of a pixel), it is within a couple of centimetres of its usual spot (loose), and the
     keyboard faces the arm within some degrees (loose; facing is that rotation in the camera frame).
-    With markers missing, which corner each one belongs to is a guess, so return the best two.
+    With markers missing, which corner each one belongs to is a guess, so return the best two, or
+    all four with a single marker. The photo of the keyboard decides, and it has to be a clear match.
     """
     if len(quads) == 4:
         c = [q.mean(0) for q in quads]
@@ -39,7 +40,7 @@ def rough_homographies(quads, size, K, facing, marker):
         lower = sorted(set(range(4)) - set(upper), key=lambda i: -c[i][0])
         return [_fit([quads[i] for i in upper + lower], [0, 1, 2, 3], size, K, facing, marker)[0]]
     fits = [_fit(quads, list(spots), size, K, facing, marker) for spots in permutations(range(4), len(quads))]
-    return [H for H, cost in sorted(fits, key=lambda f: f[1])[:2] if np.isfinite(cost)]
+    return [H for H, cost in sorted(fits, key=lambda f: f[1])[:4 if len(quads) == 1 else 2] if np.isfinite(cost)]
 
 
 def _fit(quads, spots, size, K, facing, marker):
