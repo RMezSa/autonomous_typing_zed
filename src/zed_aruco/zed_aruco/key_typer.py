@@ -32,7 +32,7 @@ from std_msgs.msg import Bool, Empty, Float64, Float64MultiArray, String
 import tf2_ros
 
 from zed_aruco.find_keyboard import KeyboardTracker, find, pose_from_homography
-from zed_aruco.pi_align import KI_PER_SEC, KP, PIAlign
+from zed_aruco.pi_align import KI, KP, PIAlign
 
 BASE, CAMERA, TIP = 'base', 'camera_optical_frame', 'finger_tip'
 # Places to look from, in order, until the keyboard is found: arm goal and pitch in degrees.
@@ -123,7 +123,7 @@ class KeyTyper(Node):
         self.vision_pub = self.create_publisher(String, '/keyboard/vision_state', 2)
         self.create_timer(0.1, self.tell)
         self.declare_parameter('kp', KP)
-        self.declare_parameter('ki', KI_PER_SEC)
+        self.declare_parameter('ki', KI)
         self.declare_parameter('compensate_delay', True)
         self.kp, self.ki = self.get_parameter('kp').value, self.get_parameter('ki').value
         self.compensate_delay = self.get_parameter('compensate_delay').value
