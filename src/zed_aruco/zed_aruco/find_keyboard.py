@@ -158,7 +158,8 @@ class KeyboardTracker:
     MAX_FLOW = 0.006     # m. Keys repeat every 19 mm, so flow alone could lock onto the next key
     MAX_SLIDE = 0.012    # m. Less than one key: how far it can really have moved if it was just seen
     SETTLED = 0.001      # m. Repeat until the answer stops moving; a bad fit never does
-    SEARCH = 30          # mm searched around the guess, which is off when joints are loose
+    SEARCH = 80          # mm searched around the guess, which is off when joints are loose or the arm swings.
+                         # Too small is worse than slow: with the real spot outside, it can take the next key
     MIN_PEAK = 0.25      # how well the photo must match there (low, because the arm covers part of it)
     MIN_LEAD = 0.05      # and how much better than anywhere else. At 0.03 it once took the next key
 

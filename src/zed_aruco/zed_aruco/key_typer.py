@@ -8,6 +8,7 @@
 4. Press: the arm holds still and the linear actuator extends until the fingertip feels the key.
    No contact means the key was not typed, and the word fails.
 """
+from collections import deque
 import json
 import math
 import threading
@@ -39,6 +40,8 @@ LOOKS = (((0.42, 0.0, 0.20), 30.0),      # low, looking slightly up
 LOOK_TIME = 2.5              # seconds to try at each place
 FACING_ARM = np.array([[0., 0, 1], [-1, 0, 0], [0, -1, 0]])   # upright keyboard in front of the arm, in the base frame
 TIP_AHEAD = 0.208            # tip is roughly this far past the IK goal point
+GLIDE_SPEED = 0.25          # m/s, average, for the moves between keys
+GLIDE_MIN = 0.4             # seconds. Longer than one swing of the arm, so that starting and stopping do not shake it
 STANDOFF = 0.020             # finger travel from hover to the key surface
 DEPTH = 0.004                # extra travel past the key surface; a switch trips at about 2 mm
 HOLD = 0.1                   # seconds held down
@@ -49,14 +52,32 @@ FINGER_MAX = 0.055
 HOVER_TOL = 0.0015
 MAX_CORRECTIONS = 8
 ALIGN_TOL = 0.0015           # finger-to-key distance, measured in the image
-ALIGN_CYCLES = 4             # consecutive frames inside the tolerance before pressing
+ALIGN_HOLD = 0.3             # seconds inside the tolerance before pressing. The arm can swing 3 to 4 times a
+                             # second with its joints still, so a shorter time can catch it passing by
 ALIGN_TIMEOUT = 15.0
+LOST_FOR = 1.5               # seconds without seeing the keyboard or the fingertip before looking again
+RETRIES = 2                  # times to look again for one key
+JUST_SEEN = 0.1              # seconds a sighting of the keyboard limits where it can be now
 FINGER_RADIUS, FINGER_LENGTH = 0.004, 0.06
-FINGER_HSV = (3, 90, 60), (22, 255, 255)   # orange tip
+FINGER_ORANGE = 1.2         # how much redder than its surroundings the orange tip is: log of red over blue
+TIP_MEMORY = 30              # sightings of the fingertip to average
+TIP_MIN = 5                  # sightings needed before trusting the memory alone
+TIP_JUMP = 0.003             # m. A sighting farther than this from the memory is bad light, not the finger
+
+
+def orange(bgr):
+    """Mask of what is much redder than its surroundings. Comparing cancels the colour of the light."""
+    light = (bgr.astype(np.float32) / 255)**2.2 + 1e-3
+    red = np.log(light[..., 2] / light[..., 0])
+    return ((red - np.median(red) > FINGER_ORANGE) & (light.max(2) > 0.004)).astype(np.uint8) * 255
 
 
 class TypingError(Exception):
     pass
+
+
+class NotAligned(TypingError):
+    """Could not line up with the key. Nothing was pressed, so it is safe to look again and retry."""
 
 
 def to_matrix(tf):
@@ -101,6 +122,8 @@ class KeyTyper(Node):
         self.detector.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
         self.detector.perspectiveRemovePixelPerCell = 8   # default 4 loses small markers
         self.bridge, self.image, self.K, self.word = CvBridge(), None, None, None
+        self.at = None      # last arm goal and pitch sent
+        self.tip_offsets = deque(maxlen=TIP_MEMORY)     # seen minus modelled fingertip, in the camera frame
         self.buf = tf2_ros.Buffer()
         tf2_ros.TransformListener(self.buf, self)
         self.goal_pub = self.create_publisher(Float64MultiArray, '/goal', 10)
@@ -130,7 +153,19 @@ class KeyTyper(Node):
         return to_matrix(self.buf.lookup_transform(BASE, frame, stamp or Time()))
 
     def move(self, goal, pitch_deg=0.0):
-        self.goal_pub.publish(Float64MultiArray(data=[float(v) for v in goal] + [0.0, pitch_deg]))
+        self.at = np.array([*goal, pitch_deg], float)
+        self.goal_pub.publish(Float64MultiArray(data=[float(v) for v in goal] + [0.0, float(pitch_deg)]))
+
+    def glide(self, goal, pitch_deg=0.0):
+        """Move there speeding up and slowing down gently: a sudden stop can swing the finger into the keys."""
+        start, end = self.at, np.array([*goal, pitch_deg], float)
+        if start is not None:            # where the arm is before the first move is not known as a goal
+            seconds, began = GLIDE_MIN + np.linalg.norm(end[:3] - start[:3]) / GLIDE_SPEED, time.time()
+            while (u := (time.time() - began) / seconds) < 1:
+                now = start + u*u*(3 - 2*u) * (end - start)
+                self.move(now[:3], now[3])
+                time.sleep(0.02)
+        self.move(goal, pitch_deg)
 
     def settle(self, frame, timeout=6.0):
         """Wait until the frame stops moving; return its pose."""
@@ -183,12 +218,14 @@ class KeyTyper(Node):
                 continue
             last_seen = self.last_seen
             guess = np.linalg.inv(camera) @ last_seen[1] @ last_seen[0]
-            just_seen = np.linalg.norm(camera[:3, 3] - last_seen[1][:3, 3]) < 0.03
+            # Only for a moment: the arm swings in ways the joints do not show, so an old sighting proves nothing.
+            age = (Time.from_msg(m.header.stamp) - Time.from_msg(last_seen[2])).nanoseconds*1e-9
+            just_seen = age < JUST_SEEN and np.linalg.norm(camera[:3, 3] - last_seen[1][:3, 3]) < 0.03
             pose, _ = self.tracker.track(self.bridge.imgmsg_to_cv2(m, 'mono8'), guess, just_seen)
             if self.track is not track:        # look() started over meanwhile
                 continue
             if pose is not None:
-                self.last_seen = pose, camera
+                self.last_seen = pose, camera, m.header.stamp
             self.track = m, pose, camera
 
     def camera_at(self, stamp):
@@ -197,6 +234,18 @@ class KeyTyper(Node):
     def project(self, p):
         q = self.K @ p
         return q[:2] / q[2]
+
+    def tip(self, bgr, model):
+        """Fingertip in the camera frame, or None while it has never been seen well.
+
+        The camera and the finger ride on the same link, so the error of the model stays the same.
+        Average it, and keep using it when the light hides the colour of the finger.
+        """
+        seen, known = self.tip_in_camera(bgr, model), len(self.tip_offsets) >= TIP_MIN
+        usual = np.median(self.tip_offsets, axis=0) if known else None
+        if seen is not None and (not known or np.linalg.norm(seen - model[:3, 3] - usual) < TIP_JUMP):
+            self.tip_offsets.append(seen - model[:3, 3])
+        return model[:3, 3] + np.median(self.tip_offsets, axis=0) if len(self.tip_offsets) >= TIP_MIN else None
 
     def tip_in_camera(self, bgr, model):
         """Correct the modelled fingertip position with where the image really shows it, or None.
@@ -212,8 +261,7 @@ class KeyTyper(Node):
         hi = np.minimum(rim.max(0) + 60, (bgr.shape[1], bgr.shape[0])).astype(int)
         if (hi - lo < 20).any():
             return None
-        roi = cv2.cvtColor(bgr[lo[1]:hi[1], lo[0]:hi[0]], cv2.COLOR_BGR2HSV)
-        seen = cv2.inRange(roi, *FINGER_HSV)
+        seen = orange(bgr[lo[1]:hi[1], lo[0]:hi[0]])
         n, labels, stats, _ = cv2.connectedComponentsWithStats(seen)
         if n < 2:
             return None
@@ -266,9 +314,10 @@ class KeyTyper(Node):
         """
         ref_goal, ref_tip, commanded = goal, self.tf(TIP)[:3, 3], time.time()
         began = time.time()
-        pi, inside, seen = PIAlign(self.kp, self.ki), 0, self.image.header.stamp
+        pi, inside, seen = PIAlign(self.kp, self.ki), None, self.image.header.stamp     # inside: since when
         key, trace, lost, end = np.array(self.keys[label][:2]), [], 0, time.time() + ALIGN_TIMEOUT
-        while time.time() < end:
+        last_good = time.time()
+        while time.time() < min(end, last_good + LOST_FOR):
             m, board, _ = self.track
             if m.header.stamp == seen:
                 time.sleep(0.003)
@@ -276,18 +325,20 @@ class KeyTyper(Node):
             seen = m.header.stamp
             bgr = self.bridge.imgmsg_to_cv2(m, 'bgr8')
             model = self.tip_model(seen)
-            tip = None if board is None or model is None else self.tip_in_camera(bgr, model)
+            tip = None if board is None or model is None else self.tip(bgr, model)
             if tip is None:          # never move or press on a frame that does not show both
-                inside, lost, blind = 0, lost + 1, 'keyboard' if board is None else 'fingertip'
+                inside, lost, blind = None, lost + 1, 'keyboard' if board is None else 'fingertip'
                 continue
+            last_good = time.time()
             axis, normal = model[:3, 2], board[:3, 2]
             gap = normal @ (board[:3, 3] - tip) / (normal @ axis)
             land = (board[:3, :3].T @ (tip + gap*axis - board[:3, 3]))[:2]
             error = key - land
             trace.append(round(1000*float(np.linalg.norm(error)), 1))
             self.target = {'key': label, 'land': land.tolist(), 'error': trace[-1]}
-            inside = inside + 1 if np.linalg.norm(error) < ALIGN_TOL else 0
-            if inside >= ALIGN_CYCLES:
+            now = seen.sec + seen.nanosec*1e-9
+            inside = (inside or now) if np.linalg.norm(error) < ALIGN_TOL else None
+            if inside and now - inside >= ALIGN_HOLD:
                 self.get_logger().info(f'{label}: error per frame {trace} mm, lost {lost}, gap {1000*gap:.1f} mm, took {time.time()-began:.1f} s')
                 return gap
             to_base = self.tf(CAMERA)[:3, :3] @ board[:3, :2]
@@ -295,12 +346,12 @@ class KeyTyper(Node):
                 if time.time() - commanded > 0.6:      # stopped: start again from where the arm really is
                     ref_goal, ref_tip = goal, self.tf(TIP, Time.from_msg(seen))[:3, 3]
                 error = error - to_base.T @ self.unseen_motion(goal, ref_goal, ref_tip, seen)
-            dx, dy = pi.step(error, seen.sec + seen.nanosec*1e-9)
+            dx, dy = pi.step(error, now)
             if dx or dy:
                 goal, commanded = goal + to_base @ [dx, dy], time.time()
                 self.move(goal)
         why = f', {lost} frames lost, last without the {blind}' if lost else ''
-        raise TypingError(f'could not align with {label}: error per frame {trace[-8:]} mm{why}')
+        raise NotAligned(f'could not align with {label}: error per frame {trace[-8:]} mm{why}')
 
     def extension(self, home):
         return float(home[:3, 2] @ (self.tf(TIP)[:3, 3] - home[:3, 3]))
@@ -351,7 +402,7 @@ class KeyTyper(Node):
                 continue
             pose, points = self.tracker.track(gray, pose_from_homography(H, self.K))
             if pose is not None:
-                self.last_seen = pose, camera
+                self.last_seen = pose, camera, seen
                 self.track = m, pose, camera
                 self.found = m, quads, facing, pose, float(s), int(points)
                 self.get_logger().info(f'keyboard found with {len(quads)} markers, photo match {s:.2f}, {points} points')
@@ -366,7 +417,7 @@ class KeyTyper(Node):
         scale = (r - TIP_AHEAD - STANDOFF) / r
         goal = np.array([key[0]*scale, key[1]*scale, key[2]])
         for _ in range(MAX_CORRECTIONS):
-            self.move(goal)
+            self.glide(goal)
             tip = self.settle(TIP)
             # The finger moves along the tool axis, so hover on that line through the key.
             miss = key - STANDOFF * tip[:3, 2] - tip[:3, 3]
@@ -401,20 +452,31 @@ class KeyTyper(Node):
         if missing or not word:          # say so before the arm moves
             raise TypingError(f"this keyboard has no key for {' '.join(missing)}" if missing else 'empty word')
         self.finger(0.0)
+        board = self.find_keyboard()
+        for i, c in enumerate(word):
+            self.typed = ''.join(k if len(k) == 1 else ' ' for k in word[:i])
+            for tries_left in range(RETRIES, -1, -1):
+                try:
+                    self.press(board, c)
+                    break
+                except NotAligned as e:
+                    if not tries_left:
+                        raise
+                    self.get_logger().info(f'{e}. Looking again')
+                    board = self.find_keyboard()
+
+    def find_keyboard(self):
+        """Look from each place until the keyboard is found. Return its pose in the arm base frame."""
         for i, (goal, pitch) in enumerate(LOOKS):
             self.track, self.target, self.phase = None, None, 'looking for the keyboard'
-            self.move(goal, pitch)
+            self.glide(goal, pitch)
             self.settle(CAMERA)
             try:
-                board = self.look()
-                break
+                return self.look()
             except TypingError as e:
                 self.get_logger().info(f'place {i + 1}: {e}')
                 if i == len(LOOKS) - 1:
                     raise
-        for i, c in enumerate(word):
-            self.typed = ''.join(k if len(k) == 1 else ' ' for k in word[:i])
-            self.press(board, c)
 
     def tell(self):
         """What a viewer needs to draw: numbers only, so it costs the control loop almost nothing."""
