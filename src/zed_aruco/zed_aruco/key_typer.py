@@ -67,16 +67,20 @@ RETRIES = 2                  # times to look again for one key
 JUST_SEEN = 0.1              # seconds a sighting of the keyboard limits where it can be now
 FINGER_RADIUS, FINGER_LENGTH = 0.004, 0.06
 FINGER_ORANGE = 1.2         # how much redder than its surroundings the orange tip is: log of red over blue
+FINGER_ORANGE_NO_BLUE = 0.6  # the same over green, for light with almost no blue. Too much sun hides this one
 TIP_MEMORY = 30              # sightings of the fingertip to average
 TIP_MIN = 5                  # sightings needed before trusting the memory alone
 TIP_JUMP = 0.003             # m. A sighting farther than this from the memory is bad light, not the finger
+TIP_OUT = 0.006              # m. Seen this far from where it is when in: the finger is about 1 cm out, or more
 
 
 def orange(bgr):
     """Mask of what is much redder than its surroundings. Comparing cancels the colour of the light."""
     light = (bgr.astype(np.float32) / 255)**2.2 + 1e-3
-    red = np.log(light[..., 2] / light[..., 0])
-    return ((red - np.median(red) > FINGER_ORANGE) & (light.max(2) > 0.004)).astype(np.uint8) * 255
+    blue, _, usual = np.median(light.reshape(-1, 3), axis=0) - 1e-3
+    other, more = (0, FINGER_ORANGE) if blue > 0.1*usual else (1, FINGER_ORANGE_NO_BLUE)
+    red = np.log(light[..., 2] / light[..., other])
+    return ((red - np.median(red) > more) & (light.max(2) > 0.004)).astype(np.uint8) * 255
 
 
 class TypingError(Exception):
@@ -243,7 +247,7 @@ class KeyTyper(Node):
         m = self.image
         model = self.tip_model(m.header.stamp)
         seen = None if model is None else self.tip_in_camera(self.bridge.imgmsg_to_cv2(m, 'bgr8'), model)
-        return seen is not None and np.linalg.norm(seen - model[:3, 3] - np.median(self.tip_offsets, axis=0)) > TIP_JUMP
+        return seen is not None and np.linalg.norm(seen - model[:3, 3] - np.median(self.tip_offsets, axis=0)) > TIP_OUT
 
     def find_markers(self, gray):
         corners, ids, _ = cv2.aruco.detectMarkers(gray, self.dictionary, parameters=self.detector)
@@ -325,8 +329,8 @@ class KeyTyper(Node):
         def far_end(mask):
             pts = np.argwhere(mask)[:, ::-1].astype(float)
             u, v = pts @ along, pts @ across
-            v = v[u > u.max() - 12]
-            return u.max() * along + (v.min() + v.max()) / 2 * across
+            # The middle of a long stretch: a red letter that touches the finger hardly moves it.
+            return u.max() * along + np.median(v[u > u.max() - 40]) * across
 
         px = self.project(tip) + far_end(labels == big) - far_end(drawn > 0)
         ray = np.linalg.solve(self.K, [px[0], px[1], 1.0])
